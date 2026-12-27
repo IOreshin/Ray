@@ -32,7 +32,7 @@ extern const D3D12_COMPARISON_FUNC g_compare_func_dx[];
 
 extern const float AnisotropyLevel;
 
-#define X(_0, _1, _2, _3, _4, _5, _6) _6,
+#define X(_0, _1, _2, _3, _4, _5, _6, _7) _6,
 extern const DXGI_FORMAT g_formats_dx[] = {
 #include "../Format.inl"
 };
@@ -177,7 +177,7 @@ bool Ray::Dx::Image::Realloc(const int w, const int h, int mip_count, const int 
             return false;
         }
 
-#ifdef ENABLE_GPU_DEBUG
+#ifdef RAY_ENABLE_GPU_DEBUG
         VkDebugUtilsObjectNameInfoEXT name_info = {VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT};
         name_info.objectType = VK_OBJECT_TYPE_IMAGE;
         name_info.objectHandle = uint64_t(new_image);
@@ -242,7 +242,7 @@ bool Ray::Dx::Image::Realloc(const int w, const int h, int mip_count, const int 
             return false;
         }
 
-#ifdef ENABLE_GPU_DEBUG
+#ifdef RAY_ENABLE_GPU_DEBUG
         VkDebugUtilsObjectNameInfoEXT name_info = {VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT};
         name_info.objectType = VK_OBJECT_TYPE_IMAGE_VIEW;
         name_info.objectHandle = uint64_t(new_image_view);
@@ -419,7 +419,7 @@ void Ray::Dx::Image::InitFromRAWData(Buffer *sbuf, int data_off, ID3D12GraphicsC
             return;
         }
 
-#ifdef ENABLE_GPU_DEBUG
+#ifdef RAY_ENABLE_GPU_DEBUG
         std::wstring temp_str(name_.begin(), name_.end());
         handle_.img->SetName(temp_str.c_str());
 #endif
@@ -486,7 +486,7 @@ void Ray::Dx::Image::InitFromRAWData(Buffer *sbuf, int data_off, ID3D12GraphicsC
             handle_.views.push_back(depth_only_view);
         }
 
-#ifdef ENABLE_GPU_DEBUG
+#ifdef RAY_ENABLE_GPU_DEBUG
         for (VkImageView view : handle_.views) {
             VkDebugUtilsObjectNameInfoEXT name_info = {VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT};
             name_info.objectType = VK_OBJECT_TYPE_IMAGE_VIEW;
@@ -841,7 +841,11 @@ void Ray::Dx::_ClearColorImage(Image &tex, const void *rgba, ID3D12GraphicsComma
 
 ////////////////////////////////////////////////////////////////////////////////////////
 
-DXGI_FORMAT Ray::Dx::DXFormatFromTexFormat(const eFormat format) { return g_formats_dx[size_t(format)]; }
+DXGI_FORMAT Ray::Dx::DXFormatFromTexFormat(const eFormat format) {
+    // No ASTC DXGI formats exist on Windows; an ASTC eFormat must never reach D3D12.
+    assert(format != eFormat::ASTC_4x4 && format != eFormat::ASTC_4x4_srgb);
+    return g_formats_dx[size_t(format)];
+}
 
 bool Ray::Dx::CanBeBlockCompressed(int w, int h, const int mip_count) {
     // NOTE: Assume only BC-formats for now

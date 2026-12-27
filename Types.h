@@ -46,7 +46,7 @@ using color_data_rgb_t = color_data_t<float, 3>;
 using color_data_rg_t = color_data_t<float, 2>;
 using color_data_r_t = color_data_t<float, 1>;
 
-enum class eAUXBuffer : uint32_t { SHL1 = 0, BaseColor = 1, DepthNormals = 2 };
+enum class eAUXBuffer : uint32_t { SHL1 = 0, BaseColor = 1, DepthNormals = 2, Variance = 3 };
 
 struct shl1_data_t {
     float coeff_r[4], coeff_g[4], coeff_b[4];
@@ -121,6 +121,8 @@ struct gpu_device_t {
 
 struct unet_filter_properties_t {
     int pass_count = 0;
-    int alias_dependencies[16][4] = {};
+    // One row per pass: every earlier pass whose tensor memory overlaps this pass's tensors. A row can
+    // hold up to pass_count - 1 entries plus the -1 terminator, hence the square size.
+    int alias_dependencies[16][16] = {};
 };
 } // namespace Ray

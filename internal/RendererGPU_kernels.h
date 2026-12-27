@@ -1,4 +1,7 @@
 
+#include "shaders/bucket_key_interface.h"
+#include "shaders/bucket_scan_interface.h"
+#include "shaders/bucket_scatter_interface.h"
 #include "shaders/convolution_interface.h"
 #include "shaders/debug_rt_interface.h"
 #include "shaders/filter_variance_interface.h"
@@ -12,14 +15,15 @@
 #include "shaders/primary_ray_gen_interface.h"
 #include "shaders/shade_interface.h"
 #include "shaders/shade_sky_interface.h"
-#include "shaders/sort_hash_rays_interface.h"
-#include "shaders/sort_init_count_table_interface.h"
-#include "shaders/sort_reduce_interface.h"
-#include "shaders/sort_reorder_rays_interface.h"
-#include "shaders/sort_scan_interface.h"
-#include "shaders/sort_scatter_interface.h"
+#include "shaders/sort_local_interface.h"
 #include "shaders/spatial_cache_resolve_interface.h"
 #include "shaders/spatial_cache_update_interface.h"
+
+// Bindless set binding is backend-specific (VK descriptor set vs DX descriptor table)
+namespace Ray::NS {
+void BindBindlessExtra(Context &ctx, CommandBuffer cmd_buf, const Pipeline &pipeline,
+                       const BindlessTexData &bindless_tex, SmallVector<Binding, 32> &bindings);
+} // namespace Ray::NS
 
 void Ray::NS::Renderer::kernel_GeneratePrimaryRays(CommandBuffer cmd_buf, const camera_t &cam, const uint32_t rand_seed,
                                                    const rect_t &rect, const int img_w, const int img_h,
@@ -80,18 +84,22 @@ void Ray::NS::Renderer::kernel_GeneratePrimaryRays(CommandBuffer cmd_buf, const 
 
 void Ray::NS::Renderer::kernel_IntersectAreaLights(CommandBuffer cmd_buf, const scene_data_t &sc_data,
                                                    const Buffer &indir_args, const Buffer &counters, const Buffer &rays,
-                                                   const Buffer &inout_hits) {
+                                                   const Buffer &sort_perm, const Buffer &inout_hits) {
     const TransitionInfo res_transitions[] = {{&indir_args, eResState::IndirectArgument},
                                               {&counters, eResState::ShaderResource},
                                               {&rays, eResState::ShaderResource},
-                                              {&inout_hits, eResState::UnorderedAccess}};
+                                              {&inout_hits, eResState::UnorderedAccess},
+                                              {&sort_perm, eResState::ShaderResource}};
     TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
 
-    const Binding bindings[] = {{eBindTarget::SBufRO, IntersectAreaLights::RAYS_BUF_SLOT, rays},
-                                {eBindTarget::SBufRO, IntersectAreaLights::LIGHTS_BUF_SLOT, sc_data.lights.gpu_buf()},
-                                {eBindTarget::SBufRO, IntersectAreaLights::CWNODES_BUF_SLOT, sc_data.light_cwnodes},
-                                {eBindTarget::SBufRO, IntersectAreaLights::COUNTERS_BUF_SLOT, counters},
-                                {eBindTarget::SBufRW, IntersectAreaLights::INOUT_HITS_BUF_SLOT, inout_hits}};
+    const Binding bindings[] = {
+        {eBindTarget::SBufRO, IntersectAreaLights::RAYS_BUF_SLOT, rays},
+        {eBindTarget::SBufRO, IntersectAreaLights::LIGHTS_BUF_SLOT, sc_data.lights.gpu_buf()},
+        {eBindTarget::SBufRO, IntersectAreaLights::CWNODES_BUF_SLOT, sc_data.light_cwnodes},
+        {eBindTarget::SBufRO, IntersectAreaLights::LIGHT_LEAF_PRIMS_BUF_SLOT, sc_data.light_leaf_prims},
+        {eBindTarget::SBufRO, IntersectAreaLights::COUNTERS_BUF_SLOT, counters},
+        {eBindTarget::SBufRW, IntersectAreaLights::INOUT_HITS_BUF_SLOT, inout_hits},
+        {eBindTarget::SBufRO, IntersectAreaLights::SORT_RAY_INDICES_BUF_SLOT, sort_perm}};
 
     IntersectAreaLights::Params uniform_params = {};
     uniform_params.img_size[0] = w_;
@@ -266,6 +274,8 @@ void Ray::NS::Renderer::kernel_Convolution(CommandBuffer cmd_buf, int in_channel
                                            const Buffer &weights, uint32_t weights_offset, uint32_t biases_offset,
                                            const Buffer &out_buf, uint32_t output_offset, int output_stride,
                                            const Image &out_debug_img) {
+    assert(rect.x == 0 && rect.y == 0);
+
     const TransitionInfo res_transitions[] = {{&img_buf1, eResState::ShaderResource},
                                               {&img_buf2, eResState::ShaderResource},
                                               {&img_buf3, eResState::ShaderResource},
@@ -329,6 +339,7 @@ void Ray::NS::Renderer::kernel_Convolution(CommandBuffer cmd_buf, int in_channel
                                            uint32_t weights_offset, uint32_t biases_offset, const Buffer &out_buf,
                                            uint32_t output_offset, int output_stride, const bool downsample,
                                            const Image &out_debug_img) {
+    assert(rect.x == 0 && rect.y == 0); // see note in the img-input kernel: shader ignores rect.x/y
     const TransitionInfo res_transitions[] = {{&out_buf, eResState::UnorderedAccess},
                                               {&out_debug_img, eResState::UnorderedAccess}};
     TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
@@ -336,7 +347,7 @@ void Ray::NS::Renderer::kernel_Convolution(CommandBuffer cmd_buf, int in_channel
     const int el_sz = use_fp16_ ? sizeof(uint16_t) : sizeof(float);
     const uint32_t weights_size = out_channels * 3 * round_up(3 * in_channels, 8) * el_sz;
     const uint32_t biases_size = out_channels * el_sz;
-    const uint32_t output_size = output_stride * (h + 2) * out_channels * el_sz;
+    const uint32_t output_size = output_stride * ((downsample ? h / 2 : h) + 2) * out_channels * el_sz;
 
     SmallVector<Binding, 16> bindings = {
         {eBindTarget::SBufRO, Convolution::IN_BUF1_SLOT, input_offset, input_buf},
@@ -399,6 +410,7 @@ void Ray::NS::Renderer::kernel_Convolution(CommandBuffer cmd_buf, int in_channel
                                            const float inv_gamma, const rect_t &rect, int w, int h,
                                            const Buffer &weights, uint32_t weights_offset, uint32_t biases_offset,
                                            const Image &out_img, const Image &out_tonemapped_img) {
+    assert(rect.x == 0 && rect.y == 0); // see note in the img-input kernel: shader ignores rect.x/y
     const TransitionInfo res_transitions[] = {{&input_buf, eResState::ShaderResource},
                                               {&out_img, eResState::UnorderedAccess},
                                               {&out_tonemapped_img, eResState::UnorderedAccess}};
@@ -450,6 +462,7 @@ void Ray::NS::Renderer::kernel_ConvolutionConcat(CommandBuffer cmd_buf, int in_c
                                                  int h, const Buffer &weights, uint32_t weights_offset,
                                                  uint32_t biases_offset, const Buffer &out_buf, uint32_t output_offset,
                                                  int output_stride, const Image &out_debug_img) {
+    assert(rect.x == 0 && rect.y == 0); // see note in the img-input kernel: shader ignores rect.x/y
     const TransitionInfo res_transitions[] = {{&out_buf, eResState::UnorderedAccess},
                                               {&out_debug_img, eResState::UnorderedAccess}};
     TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
@@ -508,6 +521,7 @@ void Ray::NS::Renderer::kernel_ConvolutionConcat(CommandBuffer cmd_buf, int in_c
                                                  uint32_t weights_offset, uint32_t biases_offset, const Buffer &out_buf,
                                                  uint32_t output_offset, int output_stride,
                                                  const Image &out_debug_img) {
+    assert(rect.x == 0 && rect.y == 0); // see note in the img-input kernel: shader ignores rect.x/y
     const TransitionInfo res_transitions[] = {{&img_buf1, eResState::ShaderResource},
                                               {&img_buf2, eResState::ShaderResource},
                                               {&out_buf, eResState::UnorderedAccess},
@@ -580,159 +594,143 @@ void Ray::NS::Renderer::kernel_PrepareIndirArgs(CommandBuffer cmd_buf, const Buf
                     ctx_->log());
 }
 
-void Ray::NS::Renderer::kernel_SortHashRays(CommandBuffer cmd_buf, const Buffer &indir_args, const Buffer &rays,
-                                            const Buffer &counters, const float root_min[3], const float cell_size[3],
-                                            const Buffer &out_hashes) {
-    const TransitionInfo res_transitions[] = {{&indir_args, eResState::IndirectArgument},
-                                              {&rays, eResState::ShaderResource},
-                                              {&counters, eResState::ShaderResource},
-                                              {&out_hashes, eResState::UnorderedAccess}};
-    TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
-
-    const Binding bindings[] = {{eBindTarget::SBufRO, SortHashRays::RAYS_BUF_SLOT, rays},
-                                {eBindTarget::SBufRO, SortHashRays::COUNTERS_BUF_SLOT, counters},
-                                {eBindTarget::SBufRW, SortHashRays::OUT_HASHES_BUF_SLOT, out_hashes}};
-
-    SortHashRays::Params uniform_params = {};
-    memcpy(&uniform_params.root_min[0], root_min, 3 * sizeof(float));
-    memcpy(&uniform_params.cell_size[0], cell_size, 3 * sizeof(float));
-
-    DispatchComputeIndirect(cmd_buf, pi_.sort_hash_rays, indir_args, 0, bindings, &uniform_params,
-                            sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
-}
-
-void Ray::NS::Renderer::kernel_SortReorderRays(CommandBuffer cmd_buf, const Buffer &indir_args,
-                                               const int indir_args_index, const Buffer &in_rays, const Buffer &indices,
-                                               const Buffer &counters, const int counter_index,
-                                               const Buffer &out_rays) {
-    const TransitionInfo res_transitions[] = {{&indir_args, eResState::IndirectArgument},
-                                              {&in_rays, eResState::ShaderResource},
-                                              {&indices, eResState::ShaderResource},
-                                              {&counters, eResState::ShaderResource},
-                                              {&out_rays, eResState::UnorderedAccess}};
-    TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
-
-    const Binding bindings[] = {{eBindTarget::SBufRO, SortReorderRays::RAYS_BUF_SLOT, in_rays},
-                                {eBindTarget::SBufRO, SortReorderRays::INDICES_BUF_SLOT, indices},
-                                {eBindTarget::SBufRO, SortReorderRays::COUNTERS_BUF_SLOT, counters},
-                                {eBindTarget::SBufRW, SortReorderRays::OUT_RAYS_BUF_SLOT, out_rays}};
-
-    SortReorderRays::Params uniform_params = {};
-    uniform_params.counter = counter_index;
-
-    DispatchComputeIndirect(cmd_buf, pi_.sort_reorder_rays, indir_args,
-                            indir_args_index * sizeof(DispatchIndirectCommand), bindings, &uniform_params,
-                            sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
-}
-
-void Ray::NS::Renderer::kernel_SortInitCountTable(CommandBuffer cmd_buf, const int shift, const Buffer &indir_args,
-                                                  const int indir_args_index, const Buffer &hashes,
-                                                  const Buffer &counters, const int counter_index,
-                                                  const Buffer &out_count_table) {
-    const TransitionInfo res_transitions[] = {{&indir_args, eResState::IndirectArgument},
-                                              {&hashes, eResState::ShaderResource},
-                                              {&counters, eResState::ShaderResource},
-                                              {&out_count_table, eResState::UnorderedAccess}};
-    TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
-
-    const Binding bindings[] = {{eBindTarget::SBufRO, SortInitCountTable::HASHES_BUF_SLOT, hashes},
-                                {eBindTarget::SBufRO, SortInitCountTable::COUNTERS_BUF_SLOT, counters},
-                                {eBindTarget::SBufRW, SortInitCountTable::OUT_COUNT_TABLE_BUF_SLOT, out_count_table}};
-
-    SortInitCountTable::Params uniform_params = {};
-    uniform_params.counter = counter_index;
-    uniform_params.shift = shift;
-
-    DispatchComputeIndirect(cmd_buf, pi_.sort_init_count_table, indir_args,
-                            indir_args_index * sizeof(DispatchIndirectCommand), bindings, &uniform_params,
-                            sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
-}
-
-void Ray::NS::Renderer::kernel_SortReduce(CommandBuffer cmd_buf, const Buffer &indir_args, int indir_args_index,
-                                          const Buffer &input, const Buffer &counters, int counter_index,
-                                          const Buffer &out_reduce_table) {
-    const TransitionInfo res_transitions[] = {{&indir_args, eResState::IndirectArgument},
-                                              {&input, eResState::ShaderResource},
-                                              {&counters, eResState::ShaderResource},
-                                              {&out_reduce_table, eResState::UnorderedAccess}};
-    TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
-
-    const Binding bindings[] = {{eBindTarget::SBufRO, SortReduce::INPUT_BUF_SLOT, input},
-                                {eBindTarget::SBufRO, SortReduce::COUNTERS_BUF_SLOT, counters},
-                                {eBindTarget::SBufRW, SortReduce::OUT_REDUCE_TABLE_BUF_SLOT, out_reduce_table}};
-
-    SortReduce::Params uniform_params = {};
-    uniform_params.counter = counter_index;
-
-    DispatchComputeIndirect(cmd_buf, pi_.sort_reduce, indir_args, indir_args_index * sizeof(DispatchIndirectCommand),
-                            bindings, &uniform_params, sizeof(uniform_params), ctx_->default_descr_alloc(),
-                            ctx_->log());
-}
-
-void Ray::NS::Renderer::kernel_SortScan(CommandBuffer cmd_buf, const Buffer &input, const Buffer &counters,
-                                        int counter_index, const Buffer &out_scan_values) {
-    SmallVector<TransitionInfo, 4> res_transitions = {{&counters, eResState::ShaderResource},
-                                                      {&out_scan_values, eResState::UnorderedAccess}};
-    if (&input != &out_scan_values) {
-        res_transitions.emplace_back(&input, eResState::ShaderResource);
+void Ray::NS::Renderer::kernel_BucketKey(CommandBuffer cmd_buf, const Buffer &indir_args, const int indir_args_index,
+                                         const environment_t &env, const Buffer &counters, const int counter_index,
+                                         const Buffer &hits, const Buffer &rays, const Buffer *sort_perm,
+                                         const scene_data_t &sc_data, const Buffer &rand_seq, const uint32_t rand_seed,
+                                         const int iteration, Span<const ImageAtlas> tex_atlases,
+                                         const BindlessTexData &bindless_tex, const Buffer &inout_grid,
+                                         const Buffer &out_keys, const Buffer &out_sky_rays,
+                                         const Buffer &out_mix_weights, const bool cache_update) {
+    // the image-pass keys own their pass's deferred-sky list (SKY_LIST=1); the cache-Update key
+    // never defers sky, so its variant is compiled SKY_LIST=0 and only reads the counters
+    Pipeline &pi = cache_update ? (sort_perm ? pi_.bucket_key_secondary_update : pi_.bucket_key_primary_update)
+                                : (sort_perm ? pi_.bucket_key_secondary : pi_.bucket_key_primary);
+    SmallVector<TransitionInfo, 16> res_transitions = {
+        {&indir_args, eResState::IndirectArgument},
+        {&counters, cache_update ? eResState::ShaderResource : eResState::UnorderedAccess},
+        {&hits, eResState::ShaderResource},
+        {&rays, eResState::ShaderResource},
+        {&sc_data.tri_materials, eResState::ShaderResource},
+        {&sc_data.materials, eResState::ShaderResource},
+        {&sc_data.material_buckets, eResState::ShaderResource},
+        {&sc_data.mesh_instances, eResState::ShaderResource},
+        {&sc_data.vertices, eResState::ShaderResource},
+        {&sc_data.vtx_indices, eResState::ShaderResource},
+        {&rand_seq, eResState::ShaderResource},
+        {&inout_grid, eResState::UnorderedAccess},
+        {&out_keys, eResState::UnorderedAccess},
+        {&out_sky_rays, eResState::UnorderedAccess},
+        {&out_mix_weights, eResState::UnorderedAccess}};
+    SmallVector<Binding, 32> bindings = {
+        {cache_update ? eBindTarget::SBufRO : eBindTarget::SBufRW, BucketKey::COUNTERS_BUF_SLOT, counters},
+        {eBindTarget::SBufRO, BucketKey::HITS_BUF_SLOT, hits},
+        {eBindTarget::SBufRO, BucketKey::RAYS_BUF_SLOT, rays},
+        {eBindTarget::SBufRO, BucketKey::TRI_MATERIALS_BUF_SLOT, sc_data.tri_materials},
+        {eBindTarget::SBufRO, BucketKey::MATERIALS_BUF_SLOT, sc_data.materials},
+        {eBindTarget::SBufRO, BucketKey::MATERIAL_BUCKETS_BUF_SLOT, sc_data.material_buckets},
+        {eBindTarget::SBufRO, BucketKey::MESH_INSTANCES_BUF_SLOT, sc_data.mesh_instances},
+        {eBindTarget::SBufRO, BucketKey::VERTICES_BUF_SLOT, sc_data.vertices},
+        {eBindTarget::SBufRO, BucketKey::VTX_INDICES_BUF_SLOT, sc_data.vtx_indices},
+        {eBindTarget::SBufRO, BucketKey::RANDOM_SEQ_BUF_SLOT, rand_seq},
+        {eBindTarget::SBufRW, BucketKey::BUCKET_GRID_BUF_SLOT, inout_grid},
+        {eBindTarget::SBufRW, BucketKey::OUT_KEYS_BUF_SLOT, out_keys},
+        {eBindTarget::SBufRW, BucketKey::OUT_SKY_RAYS_BUF_SLOT, out_sky_rays},
+        {eBindTarget::SBufRW, BucketKey::MIX_WEIGHTS_BUF_SLOT, out_mix_weights}};
+    if (sort_perm) {
+        res_transitions.push_back({sort_perm, eResState::ShaderResource});
+        bindings.push_back({eBindTarget::SBufRO, BucketKey::SORT_RAY_INDICES_BUF_SLOT, *sort_perm});
     }
     TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
 
-    const Binding bindings[] = {{eBindTarget::SBufRO, SortScan::INPUT_BUF_SLOT, input},
-                                {eBindTarget::SBufRO, SortScan::COUNTERS_BUF_SLOT, counters},
-                                {eBindTarget::SBufRW, SortScan::OUT_SCAN_VALUES_BUF_SLOT, out_scan_values}};
-
-    SortScan::Params uniform_params = {};
+    BucketKey::Params uniform_params = {};
     uniform_params.counter = counter_index;
+    uniform_params.sky_map_spread_angle = env.sky_map_spread_angle;
+    uniform_params.rand_seed = rand_seed;
+    uniform_params.iteration = iteration;
+    uniform_params.key_space = int(key_space_);
 
-    const uint32_t grp_count[3] = {1, 1, 1};
-    DispatchCompute(cmd_buf, pi_.sort_scan, grp_count, bindings, &uniform_params, sizeof(uniform_params),
+    if (use_bindless_) {
+        bindings.emplace_back(eBindTarget::Sampler, Types::TEXTURES_SAMPLER_SLOT, bindless_tex.shared_sampler);
+
+        BindBindlessExtra(*ctx_, cmd_buf, pi, bindless_tex, bindings);
+    } else {
+        bindings.emplace_back(eBindTarget::SBufRO, Types::TEXTURES_BUF_SLOT, sc_data.atlas_textures);
+        bindings.emplace_back(eBindTarget::TexArraySampled, Types::TEXTURE_ATLASES_SLOT, tex_atlases);
+    }
+
+    DispatchComputeIndirect(cmd_buf, pi, indir_args, indir_args_index * sizeof(DispatchIndirectCommand), bindings,
+                            &uniform_params, sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
+}
+
+void Ray::NS::Renderer::kernel_BucketScan(CommandBuffer cmd_buf, const Buffer &inout_scratch, const Buffer &inout_grid,
+                                          const Buffer &out_indir_args, const Buffer &out_perm) {
+    const TransitionInfo res_transitions[] = {{&inout_scratch, eResState::UnorderedAccess},
+                                              {&inout_grid, eResState::UnorderedAccess},
+                                              {&out_indir_args, eResState::UnorderedAccess},
+                                              {&out_perm, eResState::UnorderedAccess}};
+    TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
+
+    const Binding bindings[] = {{eBindTarget::SBufRW, BucketScan::BUCKET_SCRATCH_BUF_SLOT, inout_scratch},
+                                {eBindTarget::SBufRW, BucketScan::BUCKET_GRID_BUF_SLOT, inout_grid},
+                                {eBindTarget::SBufRW, BucketScan::OUT_INDIR_ARGS_SLOT, out_indir_args},
+                                {eBindTarget::SBufRW, BucketScan::OUT_PERM_BUF_SLOT, out_perm}};
+
+    BucketScan::Params uniform_params = {};
+    uniform_params.key_space = int(key_space_);
+
+    // one workgroup per bucket
+    const uint32_t grp_count[3] = {uint32_t(NUM_SHADING_BUCKETS), 1u, 1u};
+    DispatchCompute(cmd_buf, pi_.bucket_scan, grp_count, bindings, &uniform_params, sizeof(uniform_params),
                     ctx_->default_descr_alloc(), ctx_->log());
 }
 
-void Ray::NS::Renderer::kernel_SortScanAdd(CommandBuffer cmd_buf, const Buffer &indir_args, int indir_args_index,
-                                           const Buffer &input, const Buffer &scratch, const Buffer &counters,
-                                           int counter_index, const Buffer &out_scan_values) {
+void Ray::NS::Renderer::kernel_BucketScatter(CommandBuffer cmd_buf, const Buffer &indir_args,
+                                             const int indir_args_index, const Buffer &counters,
+                                             const int counter_index, const Buffer &keys, const Buffer &inout_grid,
+                                             const Buffer &out_perm) {
+    // indir_args_index 6: prepare_indir_args fills it with ceil(ray_count / SORT_LOCAL_BLOCK), so it
+    // must have run for this pass's settled ray count (primary: post ray-gen, bounce: prev bounce)
     const TransitionInfo res_transitions[] = {{&indir_args, eResState::IndirectArgument},
-                                              {&input, eResState::ShaderResource},
-                                              {&scratch, eResState::ShaderResource},
                                               {&counters, eResState::ShaderResource},
-                                              {&out_scan_values, eResState::UnorderedAccess}};
+                                              {&keys, eResState::ShaderResource},
+                                              {&inout_grid, eResState::UnorderedAccess},
+                                              {&out_perm, eResState::UnorderedAccess}};
     TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
 
-    const Binding bindings[] = {{eBindTarget::SBufRO, SortScan::INPUT_BUF_SLOT, input},
-                                {eBindTarget::SBufRO, SortScan::SCRATCH_BUF_SLOT, scratch},
-                                {eBindTarget::SBufRO, SortScan::COUNTERS_BUF_SLOT, counters},
-                                {eBindTarget::SBufRW, SortScan::OUT_SCAN_VALUES_BUF_SLOT, out_scan_values}};
+    const Binding bindings[] = {{eBindTarget::SBufRO, BucketScatter::COUNTERS_BUF_SLOT, counters},
+                                {eBindTarget::SBufRO, BucketScatter::KEYS_BUF_SLOT, keys},
+                                {eBindTarget::SBufRW, BucketScatter::BUCKET_GRID_BUF_SLOT, inout_grid},
+                                {eBindTarget::SBufRW, BucketScatter::OUT_PERM_BUF_SLOT, out_perm}};
 
-    SortScan::Params uniform_params = {};
+    BucketScatter::Params uniform_params = {};
     uniform_params.counter = counter_index;
+    uniform_params.key_space = int(key_space_);
 
-    DispatchComputeIndirect(cmd_buf, pi_.sort_scan_add, indir_args, indir_args_index * sizeof(DispatchIndirectCommand),
+    DispatchComputeIndirect(cmd_buf, pi_.bucket_scatter, indir_args, indir_args_index * sizeof(DispatchIndirectCommand),
                             bindings, &uniform_params, sizeof(uniform_params), ctx_->default_descr_alloc(),
                             ctx_->log());
 }
 
-void Ray::NS::Renderer::kernel_SortScatter(CommandBuffer cmd_buf, int shift, const Buffer &indir_args,
-                                           const int indir_args_index, const Buffer &hashes, const Buffer &sum_table,
-                                           const Buffer &counters, const int counter_index, const Buffer &out_chunks) {
+void Ray::NS::Renderer::kernel_SortLocal(CommandBuffer cmd_buf, const Buffer &indir_args, const int indir_args_index,
+                                         const Buffer &rays, const float root_min[3], const float cell_size[3],
+                                         const Buffer &counters, const int counter_index, const Buffer &out_hashes) {
     const TransitionInfo res_transitions[] = {{&indir_args, eResState::IndirectArgument},
-                                              {&hashes, eResState::ShaderResource},
-                                              {&sum_table, eResState::ShaderResource},
                                               {&counters, eResState::ShaderResource},
-                                              {&out_chunks, eResState::UnorderedAccess}};
+                                              {&rays, eResState::ShaderResource},
+                                              {&out_hashes, eResState::UnorderedAccess}};
     TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
 
-    const Binding bindings[] = {{eBindTarget::SBufRO, SortScatter::HASHES_BUF_SLOT, hashes},
-                                {eBindTarget::SBufRO, SortScatter::SUM_TABLE_BUF_SLOT, sum_table},
-                                {eBindTarget::SBufRO, SortScatter::COUNTERS_BUF_SLOT, counters},
-                                {eBindTarget::SBufRW, SortScatter::OUT_HASHES_BUF_SLOT, out_chunks}};
+    const Binding bindings[] = {{eBindTarget::SBufRO, SortLocal::COUNTERS_BUF_SLOT, counters},
+                                {eBindTarget::SBufRO, SortLocal::RAYS_BUF_SLOT, rays},
+                                {eBindTarget::SBufRW, SortLocal::OUT_HASHES_BUF_SLOT, out_hashes}};
 
-    SortScatter::Params uniform_params = {};
+    SortLocal::Params uniform_params = {};
     uniform_params.counter = counter_index;
-    uniform_params.shift = shift;
+    memcpy(&uniform_params.root_min[0], root_min, 3 * sizeof(float));
+    memcpy(&uniform_params.cell_size[0], cell_size, 3 * sizeof(float));
 
-    DispatchComputeIndirect(cmd_buf, pi_.sort_scatter, indir_args, indir_args_index * sizeof(DispatchIndirectCommand),
+    DispatchComputeIndirect(cmd_buf, pi_.sort_local, indir_args, indir_args_index * sizeof(DispatchIndirectCommand),
                             bindings, &uniform_params, sizeof(uniform_params), ctx_->default_descr_alloc(),
                             ctx_->log());
 }
@@ -740,10 +738,12 @@ void Ray::NS::Renderer::kernel_SortScatter(CommandBuffer cmd_buf, int shift, con
 void Ray::NS::Renderer::kernel_SpatialCacheUpdate(CommandBuffer cmd_buf, const cache_grid_params_t &params,
                                                   const Buffer &indir_args, const int indir_args_index,
                                                   const Buffer &counters, const int counter_index, const Buffer &inters,
-                                                  const Buffer &rays, const Buffer &cache_data,
+                                                  const Buffer &rays, const Buffer *sort_perm, const Buffer &cache_data,
                                                   const Image &radiance_img, const Image &depth_normals_img,
                                                   const Buffer &inout_entries, const Buffer &inout_voxels_curr,
                                                   const Buffer &inout_lock_buf) {
+    Pipeline &pi = sort_perm ? pi_.spatial_cache_update_perm : pi_.spatial_cache_update;
+
     SmallVector<TransitionInfo, 16> res_transitions = {{&indir_args, eResState::IndirectArgument},
                                                        {&counters, eResState::ShaderResource},
                                                        {&inters, eResState::ShaderResource},
@@ -770,15 +770,17 @@ void Ray::NS::Renderer::kernel_SpatialCacheUpdate(CommandBuffer cmd_buf, const c
     if (!ctx_->int64_atomics_supported()) {
         bindings.emplace_back(eBindTarget::SBufRW, CacheUpdate::INOUT_CACHE_LOCK_BUF_SLOT, inout_lock_buf);
     }
+    if (sort_perm) {
+        bindings.emplace_back(eBindTarget::SBufRO, CacheUpdate::SORT_RAY_INDICES_BUF_SLOT, *sort_perm);
+    }
 
     CacheUpdate::Params uniform_params = {};
     memcpy(&uniform_params.cam_pos_curr[0], params.cam_pos_curr, 3 * sizeof(float));
     uniform_params.cache_w = (w_ / RAD_CACHE_DOWNSAMPLING_FACTOR);
     uniform_params.exposure = params.exposure;
 
-    DispatchComputeIndirect(cmd_buf, pi_.spatial_cache_update, indir_args,
-                            indir_args_index * sizeof(DispatchIndirectCommand), bindings, &uniform_params,
-                            sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
+    DispatchComputeIndirect(cmd_buf, pi, indir_args, indir_args_index * sizeof(DispatchIndirectCommand), bindings,
+                            &uniform_params, sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
 }
 
 void Ray::NS::Renderer::kernel_SpatialCacheResolve(CommandBuffer cmd_buf, const cache_grid_params_t &params,
@@ -791,7 +793,7 @@ void Ray::NS::Renderer::kernel_SpatialCacheResolve(CommandBuffer cmd_buf, const 
 
     const Binding bindings[] = {
         {eBindTarget::SBufRO, CacheResolve::IN_CACHE_VOXELS_PREV_BUF_SLOT, inout_voxels_prev},
-        {eBindTarget::SBufRW, CacheResolve::INOUT_CACHE_ENTRIES_BUF_SLOT, inout_entries}, 
+        {eBindTarget::SBufRW, CacheResolve::INOUT_CACHE_ENTRIES_BUF_SLOT, inout_entries},
         {eBindTarget::SBufRW, CacheResolve::INOUT_CACHE_VOXELS_CURR_BUF_SLOT, inout_voxels_curr}};
 
     CacheResolve::Params uniform_params = {};
@@ -812,8 +814,11 @@ void Ray::NS::Renderer::kernel_SpatialCacheResolve(CommandBuffer cmd_buf, const 
 inline void Ray::NS::Renderer::kernel_ShadeSky(CommandBuffer cmd_buf, const pass_settings_t &ps, const float limit,
                                                const environment_t &env, const Buffer &indir_args,
                                                const int indir_args_index, const Buffer &hits, const Buffer &rays,
-                                               const Buffer &ray_indices, const Buffer &counters,
-                                               const scene_data_t &sc_data, const int iteration, const Image &out_img) {
+                                               const Buffer &ray_indices, const Buffer *sort_perm,
+                                               const Buffer &counters, const scene_data_t &sc_data, const int iteration,
+                                               const Image &out_img) {
+    Pipeline &pi = sort_perm ? pi_.shade_sky : pi_.shade_sky_primary;
+
     const TransitionInfo res_transitions[] = {{&indir_args, eResState::IndirectArgument},
                                               {&hits, eResState::ShaderResource},
                                               {&rays, eResState::ShaderResource},
@@ -821,20 +826,24 @@ inline void Ray::NS::Renderer::kernel_ShadeSky(CommandBuffer cmd_buf, const pass
                                               {&out_img, eResState::UnorderedAccess}};
     TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
 
-    const Binding bindings[] = {{eBindTarget::UBuf, ShadeSky::ATMOSPHERE_PARAMS_BUF_SLOT, sc_data.atmosphere_params},
-                                {eBindTarget::SBufRO, ShadeSky::RAY_INDICES_BUF_SLOT, ray_indices},
-                                {eBindTarget::SBufRO, ShadeSky::HITS_BUF_SLOT, hits},
-                                {eBindTarget::SBufRO, ShadeSky::RAYS_BUF_SLOT, rays},
-                                {eBindTarget::SBufRO, ShadeSky::COUNTERS_BUF_SLOT, counters},
-                                {eBindTarget::Tex, ShadeSky::ENV_QTREE_TEX_SLOT, sc_data.env_qtree},
-                                {eBindTarget::TexSampled, ShadeSky::TRANSMITTANCE_LUT_SLOT, sc_data.transmittance_lut},
-                                {eBindTarget::TexSampled, ShadeSky::MULTISCATTER_LUT_SLOT, sc_data.multiscatter_lut},
-                                {eBindTarget::TexSampled, ShadeSky::MOON_TEX_SLOT, sc_data.moon_tex},
-                                {eBindTarget::TexSampled, ShadeSky::WEATHER_TEX_SLOT, sc_data.weather_tex},
-                                {eBindTarget::TexSampled, ShadeSky::CIRRUS_TEX_SLOT, sc_data.cirrus_tex},
-                                {eBindTarget::TexSampled, ShadeSky::CURL_TEX_SLOT, sc_data.curl_tex},
-                                {eBindTarget::TexSampled, ShadeSky::NOISE3D_TEX_SLOT, sc_data.noise3d_tex},
-                                {eBindTarget::Image, ShadeSky::OUT_IMG_SLOT, out_img}};
+    SmallVector<Binding, 32> bindings = {
+        {eBindTarget::UBuf, ShadeSky::ATMOSPHERE_PARAMS_BUF_SLOT, sc_data.atmosphere_params},
+        {eBindTarget::SBufRO, ShadeSky::SKY_RAY_INDICES_BUF_SLOT, ray_indices},
+        {eBindTarget::SBufRO, ShadeSky::HITS_BUF_SLOT, hits},
+        {eBindTarget::SBufRO, ShadeSky::RAYS_BUF_SLOT, rays},
+        {eBindTarget::SBufRO, ShadeSky::COUNTERS_BUF_SLOT, counters},
+        {eBindTarget::Tex, ShadeSky::ENV_QTREE_TEX_SLOT, sc_data.env_qtree},
+        {eBindTarget::TexSampled, ShadeSky::TRANSMITTANCE_LUT_SLOT, sc_data.transmittance_lut},
+        {eBindTarget::TexSampled, ShadeSky::MULTISCATTER_LUT_SLOT, sc_data.multiscatter_lut},
+        {eBindTarget::TexSampled, ShadeSky::MOON_TEX_SLOT, sc_data.moon_tex},
+        {eBindTarget::TexSampled, ShadeSky::WEATHER_TEX_SLOT, sc_data.weather_tex},
+        {eBindTarget::TexSampled, ShadeSky::CIRRUS_TEX_SLOT, sc_data.cirrus_tex},
+        {eBindTarget::TexSampled, ShadeSky::CURL_TEX_SLOT, sc_data.curl_tex},
+        {eBindTarget::TexSampled, ShadeSky::NOISE3D_TEX_SLOT, sc_data.noise3d_tex},
+        {eBindTarget::Image, ShadeSky::OUT_IMG_SLOT, out_img}};
+    if (sort_perm) {
+        bindings.emplace_back(eBindTarget::SBufRO, ShadeSky::SORT_RAY_INDICES_BUF_SLOT, *sort_perm);
+    }
 
     const uint32_t rand_seed = Ref::hash(iteration);
 
@@ -866,9 +875,9 @@ inline void Ray::NS::Renderer::kernel_ShadeSky(CommandBuffer cmd_buf, const pass
                 uniform_params.light_col_point[2] *= (PI * radius * radius);
             }
 
-            DispatchComputeIndirect(cmd_buf, pi_.shade_sky, indir_args,
-                                    indir_args_index * sizeof(DispatchIndirectCommand), bindings, &uniform_params,
-                                    sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
+            DispatchComputeIndirect(cmd_buf, pi, indir_args, indir_args_index * sizeof(DispatchIndirectCommand),
+                                    bindings, &uniform_params, sizeof(uniform_params), ctx_->default_descr_alloc(),
+                                    ctx_->log());
         }
     } else if (sc_data.env.atmosphere.stars_brightness > 0.0f) {
         // Use fake lightsource (to light up the moon)
@@ -880,9 +889,8 @@ inline void Ray::NS::Renderer::kernel_ShadeSky(CommandBuffer cmd_buf, const pass
         memcpy(uniform_params.light_col_point, value_ptr(light_col), 3 * sizeof(float));
         uniform_params.light_col[3] = 0.0f;
 
-        DispatchComputeIndirect(cmd_buf, pi_.shade_sky, indir_args, indir_args_index * sizeof(DispatchIndirectCommand),
-                                bindings, &uniform_params, sizeof(uniform_params), ctx_->default_descr_alloc(),
-                                ctx_->log());
+        DispatchComputeIndirect(cmd_buf, pi, indir_args, indir_args_index * sizeof(DispatchIndirectCommand), bindings,
+                                &uniform_params, sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
     }
 }
 
@@ -893,15 +901,391 @@ inline void Ray::NS::Renderer::kernel_ShadeSkyPrimary(CommandBuffer cmd_buf, con
                                                       const Buffer &counters, const scene_data_t &sc_data,
                                                       const int iteration, const Image &out_img) {
     const float limit = (ps.clamp_direct != 0.0f) ? 3.0f * ps.clamp_direct : FLT_MAX;
-    kernel_ShadeSky(cmd_buf, ps, limit, env, indir_args, indir_args_index, hits, rays, ray_indices, counters, sc_data,
-                    iteration, out_img);
+    kernel_ShadeSky(cmd_buf, ps, limit, env, indir_args, indir_args_index, hits, rays, ray_indices, nullptr, counters,
+                    sc_data, iteration, out_img);
 }
 
 inline void Ray::NS::Renderer::kernel_ShadeSkySecondary(
     CommandBuffer cmd_buf, const pass_settings_t &ps, const float clamp_direct, const environment_t &env,
     const Buffer &indir_args, int indir_args_index, const Buffer &hits, const Buffer &rays, const Buffer &ray_indices,
-    const Buffer &counters, const scene_data_t &sc_data, int iteration, const Image &out_img) {
+    const Buffer &sort_perm, const Buffer &counters, const scene_data_t &sc_data, int iteration, const Image &out_img) {
     const float limit = (clamp_direct != 0.0f) ? 3.0f * clamp_direct : FLT_MAX;
-    kernel_ShadeSky(cmd_buf, ps, limit, env, indir_args, indir_args_index, hits, rays, ray_indices, counters, sc_data,
-                    iteration, out_img);
+    kernel_ShadeSky(cmd_buf, ps, limit, env, indir_args, indir_args_index, hits, rays, ray_indices, &sort_perm,
+                    counters, sc_data, iteration, out_img);
+}
+
+void Ray::NS::Renderer::kernel_IntersectScene(CommandBuffer cmd_buf, const Buffer &indir_args,
+                                              const int indir_args_index, const Buffer &counters,
+                                              const pass_settings_t &ps, const scene_data_t &sc_data,
+                                              const Buffer &rand_seq, const uint32_t rand_seed, const int iteration,
+                                              uint32_t node_index, const float cam_fwd[3], const float clip_dist,
+                                              Span<const ImageAtlas> tex_atlases, const BindlessTexData &bindless_tex,
+                                              const Buffer &rays, const Buffer *sort_perm, const Buffer &out_hits) {
+    Pipeline &pi = sort_perm ? pi_.intersect_scene_indirect : pi_.intersect_scene_primary;
+
+    const TransitionInfo res_transitions[] = {{&indir_args, eResState::IndirectArgument},
+                                              {&counters, eResState::ShaderResource},
+                                              {&rays, eResState::UnorderedAccess},
+                                              {&out_hits, eResState::UnorderedAccess}};
+    TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
+
+    SmallVector<Binding, 32> bindings = {
+        {eBindTarget::SBufRO, IntersectScene::VERTICES_BUF_SLOT, sc_data.vertices},
+        {eBindTarget::SBufRO, IntersectScene::VTX_INDICES_BUF_SLOT, sc_data.vtx_indices},
+        {eBindTarget::SBufRO, IntersectScene::TRI_MATERIALS_BUF_SLOT, sc_data.tri_materials},
+        {eBindTarget::SBufRO, IntersectScene::MATERIALS_BUF_SLOT, sc_data.materials},
+        {eBindTarget::SBufRO, IntersectScene::RANDOM_SEQ_BUF_SLOT, rand_seq},
+        {eBindTarget::SBufRW, IntersectScene::RAYS_BUF_SLOT, rays},
+        {eBindTarget::SBufRO, IntersectScene::COUNTERS_BUF_SLOT, counters},
+        {eBindTarget::SBufRW, IntersectScene::OUT_HITS_BUF_SLOT, out_hits}};
+    if (sort_perm) {
+        bindings.emplace_back(eBindTarget::SBufRO, IntersectScene::SORT_RAY_INDICES_BUF_SLOT, *sort_perm);
+    }
+
+    if (use_bindless_) {
+        bindings.emplace_back(eBindTarget::Sampler, Types::TEXTURES_SAMPLER_SLOT, bindless_tex.shared_sampler);
+
+        BindBindlessExtra(*ctx_, cmd_buf, pi, bindless_tex, bindings);
+    } else {
+        bindings.emplace_back(eBindTarget::SBufRO, Types::TEXTURES_BUF_SLOT, sc_data.atlas_textures);
+        bindings.emplace_back(eBindTarget::TexArraySampled, Types::TEXTURE_ATLASES_SLOT, tex_atlases);
+    }
+
+    if (use_hwrt_) {
+        bindings.emplace_back(eBindTarget::AccStruct, IntersectScene::TLAS_SLOT, sc_data.rt_tlas);
+    } else {
+        bindings.emplace_back(eBindTarget::SBufRO, IntersectScene::TRIS_BUF_SLOT, sc_data.tris);
+        bindings.emplace_back(eBindTarget::SBufRO, IntersectScene::TRI_INDICES_BUF_SLOT, sc_data.tri_indices);
+        bindings.emplace_back(eBindTarget::SBufRO, IntersectScene::NODES_BUF_SLOT, sc_data.nodes);
+        bindings.emplace_back(eBindTarget::SBufRO, IntersectScene::LEAF_PRIMS_BUF_SLOT, sc_data.leaf_prims);
+        bindings.emplace_back(eBindTarget::SBufRO, IntersectScene::MESH_INSTANCES_BUF_SLOT, sc_data.mesh_instances);
+    }
+
+    IntersectScene::Params uniform_params = {};
+    uniform_params.node_index = node_index;
+    uniform_params.clip_dist = clip_dist;
+    uniform_params.min_transp_depth = ps.min_transp_depth;
+    uniform_params.max_transp_depth = ps.max_transp_depth;
+    uniform_params.rand_seed = rand_seed;
+    uniform_params.iteration = iteration;
+    if (cam_fwd) {
+        memcpy(&uniform_params.cam_fwd[0], &cam_fwd[0], 3 * sizeof(float));
+    }
+
+    DispatchComputeIndirect(cmd_buf, pi, indir_args, indir_args_index * sizeof(DispatchIndirectCommand), bindings,
+                            &uniform_params, sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
+}
+
+void Ray::NS::Renderer::kernel_ShadePrimaryHits(
+    CommandBuffer cmd_buf, const pass_settings_t &ps, const eSpatialCacheMode cache_usage, const environment_t &env,
+    const Buffer &indir_args, const int indir_args_index, const Buffer &hits, const Buffer &rays,
+    const scene_data_t &sc_data, const Buffer &rand_seq, const uint32_t rand_seed, const int iteration,
+    const rect_t &rect, Span<const ImageAtlas> tex_atlases, const BindlessTexData &bindless_tex, const Image &out_img,
+    const Buffer &out_rays, const Buffer &out_sh_rays, const Buffer &inout_counters, const Image &out_base_color,
+    const Image &out_depth_normals, const Buffer &bucket_perm, const Buffer &bucket_scratch, const int bucket_id,
+    const bool transition_resources) {
+    // every shade dispatch runs its -DBUCKET permutation (the id is compiled into the variant),
+    // the cache-Update pass included
+    assert(bucket_id >= 0 && bucket_id < NUM_SHADING_BUCKETS);
+
+    SmallVector<TransitionInfo, 16> res_transitions = {{&indir_args, eResState::IndirectArgument},
+                                                       {&hits, eResState::ShaderResource},
+                                                       {&rays, eResState::ShaderResource},
+                                                       {&rand_seq, eResState::ShaderResource},
+                                                       {&out_img, eResState::UnorderedAccess},
+                                                       {&out_rays, eResState::UnorderedAccess},
+                                                       {&out_sh_rays, eResState::UnorderedAccess},
+                                                       {&inout_counters, eResState::UnorderedAccess},
+                                                       {&out_base_color, eResState::UnorderedAccess},
+                                                       {&out_depth_normals, eResState::UnorderedAccess},
+                                                       {&bucket_perm, eResState::ShaderResource},
+                                                       {&bucket_scratch, eResState::ShaderResource},
+                                                       {&bucket_keys_buf_, eResState::ShaderResource},
+                                                       {&bucket_mix_weights_buf_, eResState::ShaderResource}};
+    // the bucket fan-out shades per-pixel-disjoint writes, so only the loop's first dispatch
+    // needs the barrier; repeating it per dispatch just drains the previous one
+    if (transition_resources) {
+        TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
+    }
+
+    SmallVector<Binding, 32> bindings = {
+        {eBindTarget::SBufRO, Shade::HITS_BUF_SLOT, hits},
+        {eBindTarget::SBufRO, Shade::RAYS_BUF_SLOT, rays},
+        {eBindTarget::SBufRO, Shade::LIGHTS_BUF_SLOT, sc_data.lights.gpu_buf()},
+        {eBindTarget::SBufRO, Shade::LI_INDICES_BUF_SLOT, sc_data.li_indices},
+        {eBindTarget::SBufRO, Shade::TRIS_BUF_SLOT, sc_data.tris},
+        {eBindTarget::SBufRO, Shade::TRI_MATERIALS_BUF_SLOT, sc_data.tri_materials},
+        {eBindTarget::SBufRO, Shade::MATERIALS_BUF_SLOT, sc_data.materials},
+        {eBindTarget::SBufRO, Shade::MESH_INSTANCES_BUF_SLOT, sc_data.mesh_instances},
+        {eBindTarget::SBufRO, Shade::VERTICES_BUF_SLOT, sc_data.vertices},
+        {eBindTarget::SBufRO, Shade::VTX_INDICES_BUF_SLOT, sc_data.vtx_indices},
+        {eBindTarget::SBufRO, Shade::RANDOM_SEQ_BUF_SLOT, rand_seq},
+        {eBindTarget::SBufRO, Shade::LIGHT_CWNODES_BUF_SLOT, sc_data.light_cwnodes},
+        {eBindTarget::SBufRO, Shade::LIGHT_LEAF_PRIMS_BUF_SLOT, sc_data.light_leaf_prims},
+        {eBindTarget::Tex, Shade::ENV_QTREE_TEX_SLOT, sc_data.env_qtree},
+        {eBindTarget::Image, Shade::OUT_IMG_SLOT, out_img},
+        {eBindTarget::SBufRW, Shade::OUT_RAYS_BUF_SLOT, out_rays},
+        {eBindTarget::SBufRW, Shade::OUT_SH_RAYS_BUF_SLOT, out_sh_rays},
+        {eBindTarget::SBufRW, Shade::INOUT_COUNTERS_BUF_SLOT, inout_counters},
+        {eBindTarget::SBufRO, Shade::BUCKET_PERM_BUF_SLOT, bucket_perm},
+        {eBindTarget::SBufRO, Shade::BUCKET_SCRATCH_BUF_SLOT, bucket_scratch},
+        {eBindTarget::SBufRO, Shade::BUCKET_KEYS_BUF_SLOT, bucket_keys_buf_},
+        {eBindTarget::SBufRO, Shade::MIX_WEIGHTS_BUF_SLOT, bucket_mix_weights_buf_}};
+    bindings.emplace_back(eBindTarget::TexSampled, Shade::SHEEN_LTC_LUT_SLOT, sheen_ltc_lut_);
+    bindings.emplace_back(eBindTarget::TexSampled, Shade::GGX_E_LUT_SLOT, ggx_e_lut_);
+    bindings.emplace_back(eBindTarget::TexSampled, Shade::GGX_EAVG_LUT_SLOT, ggx_eavg_lut_);
+    bindings.emplace_back(eBindTarget::TexSampled, Shade::GGX_E_GLASS_LUT_SLOT, ggx_e_glass_lut_);
+    bindings.emplace_back(eBindTarget::TexSampled, Shade::GGX_E_GLASS_INV_LUT_SLOT, ggx_e_glass_inv_lut_);
+    bindings.emplace_back(eBindTarget::TexSampled, Shade::GGX_EAVG_GLASS_LUT_SLOT, ggx_eavg_glass_lut_);
+    bindings.emplace_back(eBindTarget::TexSampled, Shade::GGX_EAVG_GLASS_INV_LUT_SLOT, ggx_eavg_glass_inv_lut_);
+    if (cache_usage == eSpatialCacheMode::Query) {
+        bindings.emplace_back(eBindTarget::SBufRO, Shade::CACHE_ENTRIES_BUF_SLOT, sc_data.spatial_cache_entries);
+        bindings.emplace_back(eBindTarget::SBufRO, Shade::CACHE_VOXELS_BUF_SLOT, sc_data.spatial_cache_voxels);
+    }
+    if (out_base_color) {
+        bindings.emplace_back(eBindTarget::Image, Shade::OUT_BASE_COLOR_IMG_SLOT, out_base_color);
+    }
+    if (out_depth_normals) {
+        bindings.emplace_back(eBindTarget::Image, Shade::OUT_DEPTH_NORMALS_IMG_SLOT, out_depth_normals);
+    }
+
+    Shade::Params uniform_params = {};
+    uniform_params.rect[0] = rect.x;
+    uniform_params.rect[1] = rect.y;
+    uniform_params.rect[2] = rect.w;
+    uniform_params.rect[3] = rect.h;
+    uniform_params.iteration = iteration;
+    uniform_params.li_count = sc_data.li_count;
+    uniform_params.env_qtree_levels = sc_data.env_qtree_levels;
+    uniform_params.regularize_alpha = ps.regularize_alpha;
+
+    uniform_params.max_ray_depth =
+        Ref::pack_ray_depth(ps.max_diff_depth, ps.max_spec_depth, ps.max_refr_depth, ps.max_transp_depth);
+    uniform_params.max_total_depth = ps.max_total_depth;
+    uniform_params.min_total_depth = ps.min_total_depth;
+
+    uniform_params.rand_seed = rand_seed;
+
+    memcpy(&uniform_params.env_col[0], env.env_col, 3 * sizeof(float));
+    memcpy(&uniform_params.env_col[3], &env.env_map, sizeof(uint32_t));
+    memcpy(&uniform_params.back_col[0], env.back_col, 3 * sizeof(float));
+    memcpy(&uniform_params.back_col[3], &env.back_map, sizeof(uint32_t));
+
+    uniform_params.env_map_res = env.env_map_res;
+    uniform_params.back_map_res = env.back_map_res;
+
+    uniform_params.env_rotation = env.env_map_rotation;
+    uniform_params.back_rotation = env.back_map_rotation;
+    uniform_params.env_light_index = sc_data.env.light_index;
+
+    uniform_params.sky_map_spread_angle = env.sky_map_spread_angle;
+
+    uniform_params.limit_direct = (ps.clamp_direct != 0.0f) ? 3.0f * ps.clamp_direct : FLT_MAX;
+    uniform_params.limit_indirect = (ps.clamp_direct != 0.0f) ? 3.0f * ps.clamp_direct : FLT_MAX;
+
+    memcpy(&uniform_params.cam_pos_and_exposure[0], sc_data.spatial_cache_grid.cam_pos_curr, 3 * sizeof(float));
+    uniform_params.cam_pos_and_exposure[3] = sc_data.spatial_cache_grid.exposure;
+
+    Pipeline *pi = &pi_.shade_primary_bucket[bucket_id];
+    if (cache_usage == eSpatialCacheMode::Update) {
+        pi = &pi_.shade_primary_cache_update_bucket[bucket_id];
+    } else if (cache_usage == eSpatialCacheMode::Query) {
+        pi = &pi_.shade_primary_cache_query_bucket[bucket_id];
+    }
+
+    if (use_bindless_) {
+        bindings.emplace_back(eBindTarget::Sampler, Types::TEXTURES_SAMPLER_SLOT, bindless_tex.shared_sampler);
+
+        BindBindlessExtra(*ctx_, cmd_buf, *pi, bindless_tex, bindings);
+    } else {
+        bindings.emplace_back(eBindTarget::SBufRO, Types::TEXTURES_BUF_SLOT, sc_data.atlas_textures);
+        bindings.emplace_back(eBindTarget::TexArraySampled, Types::TEXTURE_ATLASES_SLOT, tex_atlases);
+    }
+
+    DispatchComputeIndirect(cmd_buf, *pi, indir_args, indir_args_index * sizeof(DispatchIndirectCommand), bindings,
+                            &uniform_params, sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
+}
+
+void Ray::NS::Renderer::kernel_ShadeSecondaryHits(
+    CommandBuffer cmd_buf, const pass_settings_t &ps, const eSpatialCacheMode cache_usage, float clamp_direct,
+    const environment_t &env, const Buffer &indir_args, const int indir_args_index, const Buffer &hits,
+    const Buffer &rays, const scene_data_t &sc_data, const Buffer &rand_seq, const uint32_t rand_seed,
+    const int iteration, Span<const ImageAtlas> tex_atlases, const BindlessTexData &bindless_tex, const Image &out_img,
+    const Buffer &out_rays, const Buffer &out_sh_rays, const Buffer &sort_perm, const Buffer &inout_counters,
+    const Image &out_base_color, const Image &out_depth_normals, const Buffer &bucket_perm,
+    const Buffer &bucket_scratch, const int bucket_id, const bool transition_resources) {
+    // every shade dispatch runs its -DBUCKET permutation (the id is compiled into the variant),
+    // the cache-Update pass included
+    assert(bucket_id >= 0 && bucket_id < NUM_SHADING_BUCKETS);
+
+    SmallVector<TransitionInfo, 16> res_transitions = {{&indir_args, eResState::IndirectArgument},
+                                                       {&hits, eResState::ShaderResource},
+                                                       {&rays, eResState::ShaderResource},
+                                                       {&rand_seq, eResState::ShaderResource},
+                                                       {&out_img, eResState::UnorderedAccess},
+                                                       {&out_rays, eResState::UnorderedAccess},
+                                                       {&out_sh_rays, eResState::UnorderedAccess},
+                                                       {&inout_counters, eResState::UnorderedAccess},
+                                                       {&out_base_color, eResState::UnorderedAccess},
+                                                       {&out_depth_normals, eResState::UnorderedAccess},
+                                                       {&sort_perm, eResState::ShaderResource},
+                                                       {&bucket_perm, eResState::ShaderResource},
+                                                       {&bucket_scratch, eResState::ShaderResource},
+                                                       {&bucket_keys_buf_, eResState::ShaderResource},
+                                                       {&bucket_mix_weights_buf_, eResState::ShaderResource}};
+    // the bucket fan-out shades per-pixel-disjoint writes, so only the loop's first dispatch
+    // needs the barrier; repeating it per dispatch just drains the previous one
+    if (transition_resources) {
+        TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
+    }
+
+    SmallVector<Binding, 32> bindings = {
+        {eBindTarget::SBufRO, Shade::HITS_BUF_SLOT, hits},
+        {eBindTarget::SBufRO, Shade::RAYS_BUF_SLOT, rays},
+        {eBindTarget::SBufRO, Shade::LIGHTS_BUF_SLOT, sc_data.lights.gpu_buf()},
+        {eBindTarget::SBufRO, Shade::LI_INDICES_BUF_SLOT, sc_data.li_indices},
+        {eBindTarget::SBufRO, Shade::TRIS_BUF_SLOT, sc_data.tris},
+        {eBindTarget::SBufRO, Shade::TRI_MATERIALS_BUF_SLOT, sc_data.tri_materials},
+        {eBindTarget::SBufRO, Shade::MATERIALS_BUF_SLOT, sc_data.materials},
+        {eBindTarget::SBufRO, Shade::MESH_INSTANCES_BUF_SLOT, sc_data.mesh_instances},
+        {eBindTarget::SBufRO, Shade::VERTICES_BUF_SLOT, sc_data.vertices},
+        {eBindTarget::SBufRO, Shade::VTX_INDICES_BUF_SLOT, sc_data.vtx_indices},
+        {eBindTarget::SBufRO, Shade::RANDOM_SEQ_BUF_SLOT, rand_seq},
+        {eBindTarget::SBufRO, Shade::LIGHT_CWNODES_BUF_SLOT, sc_data.light_cwnodes},
+        {eBindTarget::SBufRO, Shade::LIGHT_LEAF_PRIMS_BUF_SLOT, sc_data.light_leaf_prims},
+        {eBindTarget::Tex, Shade::ENV_QTREE_TEX_SLOT, sc_data.env_qtree},
+        {eBindTarget::TexSampled, Shade::SHEEN_LTC_LUT_SLOT, sheen_ltc_lut_},
+        {eBindTarget::TexSampled, Shade::GGX_E_LUT_SLOT, ggx_e_lut_},
+        {eBindTarget::TexSampled, Shade::GGX_EAVG_LUT_SLOT, ggx_eavg_lut_},
+        {eBindTarget::TexSampled, Shade::GGX_E_GLASS_LUT_SLOT, ggx_e_glass_lut_},
+        {eBindTarget::TexSampled, Shade::GGX_E_GLASS_INV_LUT_SLOT, ggx_e_glass_inv_lut_},
+        {eBindTarget::TexSampled, Shade::GGX_EAVG_GLASS_LUT_SLOT, ggx_eavg_glass_lut_},
+        {eBindTarget::TexSampled, Shade::GGX_EAVG_GLASS_INV_LUT_SLOT, ggx_eavg_glass_inv_lut_},
+        {eBindTarget::Image, Shade::OUT_IMG_SLOT, out_img},
+        {eBindTarget::SBufRW, Shade::OUT_RAYS_BUF_SLOT, out_rays},
+        {eBindTarget::SBufRW, Shade::OUT_SH_RAYS_BUF_SLOT, out_sh_rays},
+        {eBindTarget::SBufRW, Shade::INOUT_COUNTERS_BUF_SLOT, inout_counters},
+        {eBindTarget::SBufRO, Shade::SORT_RAY_INDICES_BUF_SLOT, sort_perm},
+        {eBindTarget::SBufRO, Shade::BUCKET_PERM_BUF_SLOT, bucket_perm},
+        {eBindTarget::SBufRO, Shade::BUCKET_SCRATCH_BUF_SLOT, bucket_scratch},
+        {eBindTarget::SBufRO, Shade::BUCKET_KEYS_BUF_SLOT, bucket_keys_buf_},
+        {eBindTarget::SBufRO, Shade::MIX_WEIGHTS_BUF_SLOT, bucket_mix_weights_buf_}};
+    if (cache_usage == eSpatialCacheMode::Query) {
+        bindings.emplace_back(eBindTarget::SBufRO, Shade::CACHE_ENTRIES_BUF_SLOT, sc_data.spatial_cache_entries);
+        bindings.emplace_back(eBindTarget::SBufRO, Shade::CACHE_VOXELS_BUF_SLOT, sc_data.spatial_cache_voxels);
+    }
+    if (out_base_color) {
+        bindings.emplace_back(eBindTarget::Image, Shade::OUT_BASE_COLOR_IMG_SLOT, out_base_color);
+    }
+    if (out_depth_normals) {
+        bindings.emplace_back(eBindTarget::Image, Shade::OUT_DEPTH_NORMALS_IMG_SLOT, out_depth_normals);
+    }
+
+    Shade::Params uniform_params = {};
+    uniform_params.iteration = iteration;
+    uniform_params.li_count = sc_data.li_count;
+    uniform_params.env_qtree_levels = sc_data.env_qtree_levels;
+    uniform_params.regularize_alpha = ps.regularize_alpha;
+
+    uniform_params.max_ray_depth =
+        Ref::pack_ray_depth(ps.max_diff_depth, ps.max_spec_depth, ps.max_refr_depth, ps.max_transp_depth);
+    uniform_params.max_total_depth = ps.max_total_depth;
+    uniform_params.min_total_depth = ps.min_total_depth;
+
+    uniform_params.rand_seed = rand_seed;
+
+    memcpy(&uniform_params.env_col[0], env.env_col, 3 * sizeof(float));
+    memcpy(&uniform_params.env_col[3], &env.env_map, sizeof(uint32_t));
+    memcpy(&uniform_params.back_col[0], env.back_col, 3 * sizeof(float));
+    memcpy(&uniform_params.back_col[3], &env.back_map, sizeof(uint32_t));
+
+    uniform_params.env_map_res = env.env_map_res;
+    uniform_params.back_map_res = env.back_map_res;
+
+    uniform_params.env_rotation = env.env_map_rotation;
+    uniform_params.back_rotation = env.back_map_rotation;
+    uniform_params.env_light_index = sc_data.env.light_index;
+
+    uniform_params.sky_map_spread_angle = env.sky_map_spread_angle;
+
+    uniform_params.limit_direct = (clamp_direct != 0.0f) ? 3.0f * clamp_direct : FLT_MAX;
+    uniform_params.limit_indirect = (ps.clamp_indirect != 0.0f) ? 3.0f * ps.clamp_indirect : FLT_MAX;
+
+    memcpy(&uniform_params.cam_pos_and_exposure[0], sc_data.spatial_cache_grid.cam_pos_curr, 3 * sizeof(float));
+    uniform_params.cam_pos_and_exposure[3] = sc_data.spatial_cache_grid.exposure;
+
+    Pipeline *pi = &pi_.shade_secondary_bucket[bucket_id];
+    if (cache_usage == eSpatialCacheMode::Update) {
+        pi = &pi_.shade_secondary_cache_update_bucket[bucket_id];
+    } else if (cache_usage == eSpatialCacheMode::Query) {
+        pi = &pi_.shade_secondary_cache_query_bucket[bucket_id];
+    }
+
+    if (use_bindless_) {
+        bindings.emplace_back(eBindTarget::Sampler, Types::TEXTURES_SAMPLER_SLOT, bindless_tex.shared_sampler);
+
+        BindBindlessExtra(*ctx_, cmd_buf, *pi, bindless_tex, bindings);
+    } else {
+        bindings.emplace_back(eBindTarget::SBufRO, Types::TEXTURES_BUF_SLOT, sc_data.atlas_textures);
+        bindings.emplace_back(eBindTarget::TexArraySampled, Types::TEXTURE_ATLASES_SLOT, tex_atlases);
+    }
+
+    DispatchComputeIndirect(cmd_buf, *pi, indir_args, indir_args_index * sizeof(DispatchIndirectCommand), bindings,
+                            &uniform_params, sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
+}
+
+void Ray::NS::Renderer::kernel_IntersectSceneShadow(
+    CommandBuffer cmd_buf, const pass_settings_t &ps, const Buffer &indir_args, const int indir_args_index,
+    const Buffer &counters, const scene_data_t &sc_data, const Buffer &rand_seq, const uint32_t rand_seed,
+    const int iteration, const uint32_t node_index, const float clamp_val, Span<const ImageAtlas> tex_atlases,
+    const BindlessTexData &bindless_tex, const Buffer &sh_rays, const Image &out_img) {
+    const TransitionInfo res_transitions[] = {{&indir_args, eResState::IndirectArgument},
+                                              {&counters, eResState::ShaderResource},
+                                              {&sh_rays, eResState::ShaderResource},
+                                              {&out_img, eResState::UnorderedAccess}};
+    TransitionResourceStates(cmd_buf, AllStages, AllStages, res_transitions);
+
+    SmallVector<Binding, 32> bindings = {
+        {eBindTarget::SBufRO, IntersectSceneShadow::TRIS_BUF_SLOT, sc_data.tris},
+        {eBindTarget::SBufRO, IntersectSceneShadow::TRI_INDICES_BUF_SLOT, sc_data.tri_indices},
+        {eBindTarget::SBufRO, IntersectSceneShadow::TRI_MATERIALS_BUF_SLOT, sc_data.tri_materials},
+        {eBindTarget::SBufRO, IntersectSceneShadow::MATERIALS_BUF_SLOT, sc_data.materials},
+        {eBindTarget::SBufRO, IntersectSceneShadow::NODES_BUF_SLOT, sc_data.nodes},
+        {eBindTarget::SBufRO, IntersectSceneShadow::LEAF_PRIMS_BUF_SLOT, sc_data.leaf_prims},
+        {eBindTarget::SBufRO, IntersectSceneShadow::MESH_INSTANCES_BUF_SLOT, sc_data.mesh_instances},
+        {eBindTarget::SBufRO, IntersectSceneShadow::VERTICES_BUF_SLOT, sc_data.vertices},
+        {eBindTarget::SBufRO, IntersectSceneShadow::VTX_INDICES_BUF_SLOT, sc_data.vtx_indices},
+        {eBindTarget::SBufRO, IntersectSceneShadow::SH_RAYS_BUF_SLOT, sh_rays},
+        {eBindTarget::SBufRO, IntersectSceneShadow::COUNTERS_BUF_SLOT, counters},
+        {eBindTarget::SBufRO, IntersectSceneShadow::LIGHTS_BUF_SLOT, sc_data.lights.gpu_buf()},
+        {eBindTarget::SBufRO, IntersectSceneShadow::LIGHT_CWNODES_BUF_SLOT, sc_data.light_cwnodes},
+        {eBindTarget::SBufRO, IntersectSceneShadow::LIGHT_LEAF_PRIMS_BUF_SLOT, sc_data.light_leaf_prims},
+        {eBindTarget::SBufRO, IntersectSceneShadow::RANDOM_SEQ_BUF_SLOT, rand_seq},
+        {eBindTarget::Image, IntersectSceneShadow::INOUT_IMG_SLOT, out_img}};
+
+    if (use_hwrt_) {
+        bindings.emplace_back(eBindTarget::AccStruct, IntersectSceneShadow::TLAS_SLOT, sc_data.rt_tlas);
+    }
+
+    if (use_bindless_) {
+        bindings.emplace_back(eBindTarget::Sampler, Types::TEXTURES_SAMPLER_SLOT, bindless_tex.shared_sampler);
+
+        BindBindlessExtra(*ctx_, cmd_buf, pi_.intersect_scene_shadow, bindless_tex, bindings);
+    } else {
+        bindings.emplace_back(eBindTarget::SBufRO, Types::TEXTURES_BUF_SLOT, sc_data.atlas_textures);
+        bindings.emplace_back(eBindTarget::TexArraySampled, Types::TEXTURE_ATLASES_SLOT, tex_atlases);
+    }
+
+    IntersectSceneShadow::Params uniform_params = {};
+    uniform_params.node_index = node_index;
+    uniform_params.max_transp_depth = ps.max_transp_depth;
+    uniform_params.lights_node_index = 0; // tree root
+    uniform_params.blocker_lights_count = sc_data.blocker_lights_count;
+    uniform_params.clamp_val = (clamp_val != 0.0f) ? 3.0f * clamp_val : FLT_MAX;
+    uniform_params.rand_seed = rand_seed;
+    uniform_params.iteration = iteration;
+
+    DispatchComputeIndirect(cmd_buf, pi_.intersect_scene_shadow, indir_args,
+                            indir_args_index * sizeof(DispatchIndirectCommand), bindings, &uniform_params,
+                            sizeof(uniform_params), ctx_->default_descr_alloc(), ctx_->log());
 }

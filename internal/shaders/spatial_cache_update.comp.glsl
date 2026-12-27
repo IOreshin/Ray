@@ -19,6 +19,12 @@ layout(std430, binding = RAYS_BUF_SLOT) readonly buffer Rays {
     ray_data_t g_rays[];
 };
 
+#if PERM
+layout(std430, binding = SORT_RAY_INDICES_BUF_SLOT) readonly buffer SortRayIndices {
+    uint g_sort_ray_indices[];
+};
+#endif
+
 layout(std430, binding = COUNTERS_BUF_SLOT) readonly buffer Counters {
     uint g_counters[];
 };
@@ -31,7 +37,11 @@ layout(std430, binding = INOUT_CACHE_DATA_BUF_SLOT) buffer InOutCacheData {
 };
 
 layout(std430, binding = INOUT_CACHE_ENTRIES_BUF_SLOT) buffer InOutCacheEntries {
+#if NO_64BIT_ATOMICS
+    uint g_inout_cache_entries[];
+#else
     uint64_t g_inout_cache_entries[];
+#endif
 };
 
 layout(std430, binding = INOUT_CACHE_VOXELS_BUF_SLOT) buffer InOutCacheVoxels {
@@ -52,22 +62,30 @@ uint64_t AtomicCompSwapEntry(const uint i, const uint64_t compare, const uint64_
 #if !NO_64BIT_ATOMICS
     const uint64_t ret = atomicCompSwap(g_inout_cache_entries[i], compare, data);
 #else
-    const uint Retries = 8;
-    uint fuse = 0;
-    bool busy = true;
+    // Claim-empty-slot CAS without 64-bit atomics: bit0 = claimed, bit1 = published. The winner
+    // publishes with atomicExchange then sets bit1; losers spin on bit1 so they never read a
+    // half-written pair (a torn read drops the insert and starves the cache).
     uint64_t ret = 0xffffffffu;
-    while (busy && fuse < Retries) {
-        const uint state = atomicExchange(g_inout_lock_buffer[i], 0xAAAAAAAAu);
-        busy = (state != 0);
-        if (state != 0xAAAAAAAAu) {
-            ret = g_inout_cache_entries[i];
-            if (ret == compare) {
-                g_inout_cache_entries[i] = data;
+    uint lo = atomicAdd(g_inout_cache_entries[2 * i], 0u);
+    uint hi = atomicAdd(g_inout_cache_entries[2 * i + 1], 0u);
+    if (lo != 0 || hi != 0) {
+        ret = (uint64_t(hi) << 32) | uint64_t(lo);
+    } else if (atomicOr(g_inout_lock_buffer[i], 1u) == 0) {
+        atomicExchange(g_inout_cache_entries[2 * i], uint(data & 0xffffffffu));
+        atomicExchange(g_inout_cache_entries[2 * i + 1], uint(data >> 32));
+        atomicOr(g_inout_lock_buffer[i], 2u);
+        ret = 0;
+    } else {
+        for (uint t = 0; t < 32; ++t) {
+            if ((atomicOr(g_inout_lock_buffer[i], 0u) & 2u) != 0u) {
+                break;
             }
-            atomicExchange(g_inout_lock_buffer[i], state);
-            fuse = Retries;
         }
-        ++fuse;
+        lo = atomicAdd(g_inout_cache_entries[2 * i], 0u);
+        hi = atomicAdd(g_inout_cache_entries[2 * i + 1], 0u);
+        if (lo != 0 || hi != 0) {
+            ret = (uint64_t(hi) << 32) | uint64_t(lo);
+        }
     }
 #endif
     return ret;
@@ -93,7 +111,8 @@ uint insert_entry(const vec3 p, const vec3 n, const cache_grid_params_t params) 
 }
 
 void accumulate_cache_voxel(const uint i, const vec3 r, const uint sample_data) {
-    const uvec3 data = uvec3(r * RAD_CACHE_RADIANCE_SCALE);
+    const vec3 rc = clamp(r, vec3(0.0), vec3(RAD_CACHE_RADIANCE_CLAMP));
+    const uvec3 data = uvec3(rc * RAD_CACHE_RADIANCE_SCALE);
     if (data.x > 0) {
         atomicAdd(g_inout_cache_voxels[4 * i + 0], data.x);
     }
@@ -122,11 +141,18 @@ void main() {
     grid_params.scale = RAD_CACHE_GRID_SCALE;
     grid_params.exposure = g_params.exposure;
 
-    const int x = int((g_rays[index].xy >> 16) & 0xffff);
-    const int y = int(g_rays[index].xy & 0xffff);
+    // hits are slot-space; without the perm resolve rays[index]/hits[index] pair different rays
+#if PERM
+    const int ray_index = int(g_sort_ray_indices[index]);
+#else
+    const int ray_index = index;
+#endif
+
+    const int x = int((g_rays[ray_index].xy >> 16) & 0xffff);
+    const int y = int(g_rays[ray_index].xy & 0xffff);
 
     const hit_data_t inter = g_hits[index];
-    const ray_data_t ray = g_rays[index];
+    const ray_data_t ray = g_rays[ray_index];
 
     const vec3 ro = vec3(ray.o[0], ray.o[1], ray.o[2]);
     const vec3 I = vec3(ray.d[0], ray.d[1], ray.d[2]);

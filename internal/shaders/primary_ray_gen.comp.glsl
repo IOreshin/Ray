@@ -110,7 +110,7 @@ void main() {
         const vec2 lens_rand = get_scrambled_2d_rand(RAND_DIM_LENS, rand_hash, g_params.iteration - 1);
 
         offset = 2.0 * lens_rand - vec2(1.0);
-        if (offset.x != 0.0 && offset.y != 0.0) {
+        if (offset.x != 0.0 || offset.y != 0.0) {
             float theta, r;
             if (abs(offset[0]) > abs(offset[1])) {
                 r = offset[0];
@@ -149,6 +149,7 @@ void main() {
     new_ray.d[1] = _d[1];
     new_ray.d[2] = _d[2];
     new_ray.c[0] = new_ray.c[1] = new_ray.c[2] = 1.0;
+    new_ray.fw[0] = new_ray.fw[1] = new_ray.fw[2] = 1.0;
 
     // air ior is implicit
     new_ray.ior[0] = new_ray.ior[1] = new_ray.ior[2] = new_ray.ior[3] = -1.0;

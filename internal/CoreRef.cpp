@@ -243,34 +243,71 @@ force_inline long bbox_test_oct(const float p[3], const wbvh_node_t &node) {
     return mask;
 }
 
-force_inline long bbox_test_oct(const float p[3], const cwbvh_node_t &node) {
-    // Unpack bounds
-    const float ext[3] = {(node.bbox_max[0] - node.bbox_min[0]) / 255.0f,
-                          (node.bbox_max[1] - node.bbox_min[1]) / 255.0f,
-                          (node.bbox_max[2] - node.bbox_min[2]) / 255.0f};
-    alignas(16) float bbox_min[3][8], bbox_max[3][8];
-    for (int i = 0; i < 8; ++i) {
-        bbox_min[0][i] = bbox_min[1][i] = bbox_min[2][i] = -MAX_DIST;
-        bbox_max[0][i] = bbox_max[1][i] = bbox_max[2][i] = MAX_DIST;
-        if (node.ch_bbox_min[0][i] != 0xff || node.ch_bbox_max[0][i] != 0) {
-            bbox_min[0][i] = node.bbox_min[0] + node.ch_bbox_min[0][i] * ext[0];
-            bbox_min[1][i] = node.bbox_min[1] + node.ch_bbox_min[1][i] * ext[1];
-            bbox_min[2][i] = node.bbox_min[2] + node.ch_bbox_min[2][i] * ext[2];
+// Reconstruct 2^e by placing e into the float exponent field (CWBVH paper trick)
+force_inline float pow2FromExp(int e) {
+    const int bits = (e + 127) << 23;
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
 
-            bbox_max[0][i] = node.bbox_min[0] + node.ch_bbox_max[0][i] * ext[0];
-            bbox_max[1][i] = node.bbox_min[1] + node.ch_bbox_max[1][i] * ext[1];
-            bbox_max[2][i] = node.bbox_min[2] + node.ch_bbox_max[2][i] * ext[2];
-        }
+// One 4-child group of the dequantization (see unpack_cwbvh_children)
+force_inline void unpack_cwbvh_child_group(const float node_min[3], const float ext[3], const uint8_t ch_min[3][8],
+                                           const uint8_t ch_max[3][8], const int g, float bbox_min[3][8],
+                                           float bbox_max[3][8]) {
+    const fvec4 base[3] = {fvec4{node_min[0]}, fvec4{node_min[1]}, fvec4{node_min[2]}};
+    const fvec4 step[3] = {fvec4{ext[0]}, fvec4{ext[1]}, fvec4{ext[2]}};
+
+    const ivec4 qmin[3] = {ivec4::load_u8x4(ch_min[0] + g * 4), ivec4::load_u8x4(ch_min[1] + g * 4),
+                           ivec4::load_u8x4(ch_min[2] + g * 4)};
+    const ivec4 qmax[3] = {ivec4::load_u8x4(ch_max[0] + g * 4), ivec4::load_u8x4(ch_max[1] + g * 4),
+                           ivec4::load_u8x4(ch_max[2] + g * 4)};
+
+    // degenerate slots (the infinite-box encoding) keep infinite boxes
+    const ivec4 real = ~((qmin[0] == ivec4{255}) & (qmax[0] == ivec4{0}));
+
+    for (int i = 0; i < 3; ++i) {
+        select(real, base[i] + fvec4(qmin[i]) * step[i], fvec4{-MAX_DIST})
+            .store_to(&bbox_min[i][g * 4], vector_aligned);
+        select(real, base[i] + fvec4(qmax[i]) * step[i], fvec4{MAX_DIST}).store_to(&bbox_max[i][g * 4], vector_aligned);
     }
+}
+
+// Vectorized dequantization of the 8 children into the given arrays (two 4-wide groups)
+force_inline void unpack_cwbvh_children(const float node_min[3], const float ext[3], const uint8_t ch_min[3][8],
+                                        const uint8_t ch_max[3][8], float bbox_min[3][8], float bbox_max[3][8]) {
+    for (int g = 0; g < 2; ++g) {
+        unpack_cwbvh_child_group(node_min, ext, ch_min, ch_max, g, bbox_min, bbox_max);
+    }
+}
+
+force_inline long bbox_test_oct(const float p[3], const cwbvh_node_t &node) {
+    // Unpack bounds in portions of 4 children inside the test loop; NOTE: this overload also
+    // receives light_cwbvh_node_t (derived), so the infinite-box encoding must be honored here
+    const fvec4 step[3] = {fvec4{pow2FromExp(node.ch_exp[0])}, fvec4{pow2FromExp(node.ch_exp[1])},
+                           fvec4{pow2FromExp(node.ch_exp[2])}};
+    const fvec4 base[3] = {fvec4{node.bbox_min[0]}, fvec4{node.bbox_min[1]}, fvec4{node.bbox_min[2]}};
+    const fvec4 p0{p[0]}, p1{p[1]}, p2{p[2]};
 
     long mask = 0;
-    UNROLLED_FOR_R(i, 2, { // NOLINT
-        const fvec4 fmask = (fvec4{&bbox_min[0][4 * i], vector_aligned} <= p[0]) &
-                            (fvec4{&bbox_min[1][4 * i], vector_aligned} <= p[1]) &
-                            (fvec4{&bbox_min[2][4 * i], vector_aligned} <= p[2]) &
-                            (fvec4{&bbox_max[0][4 * i], vector_aligned} >= p[0]) &
-                            (fvec4{&bbox_max[1][4 * i], vector_aligned} >= p[1]) &
-                            (fvec4{&bbox_max[2][4 * i], vector_aligned} >= p[2]);
+    UNROLLED_FOR_R(g, 2, { // NOLINT
+        const ivec4 qmin0 = ivec4::load_u8x4(node.ch_bbox_min[0] + g * 4);
+        const ivec4 qmin1 = ivec4::load_u8x4(node.ch_bbox_min[1] + g * 4);
+        const ivec4 qmin2 = ivec4::load_u8x4(node.ch_bbox_min[2] + g * 4);
+        const ivec4 qmax0 = ivec4::load_u8x4(node.ch_bbox_max[0] + g * 4);
+        const ivec4 qmax1 = ivec4::load_u8x4(node.ch_bbox_max[1] + g * 4);
+        const ivec4 qmax2 = ivec4::load_u8x4(node.ch_bbox_max[2] + g * 4);
+
+        // degenerate slots (the infinite-box encoding) keep infinite boxes
+        const ivec4 real = ~((qmin0 == ivec4{255}) & (qmax0 == ivec4{0}));
+        const fvec4 mn0 = select(real, base[0] + fvec4(qmin0) * step[0], fvec4{-MAX_DIST});
+        const fvec4 mn1 = select(real, base[1] + fvec4(qmin1) * step[1], fvec4{-MAX_DIST});
+        const fvec4 mn2 = select(real, base[2] + fvec4(qmin2) * step[2], fvec4{-MAX_DIST});
+        const fvec4 mx0 = select(real, base[0] + fvec4(qmax0) * step[0], fvec4{MAX_DIST});
+        const fvec4 mx1 = select(real, base[1] + fvec4(qmax1) * step[1], fvec4{MAX_DIST});
+        const fvec4 mx2 = select(real, base[2] + fvec4(qmax2) * step[2], fvec4{MAX_DIST});
+
+        const fvec4 fmask = (mn0 <= p0) & (mn1 <= p1) & (mn2 <= p2) & (mx0 >= p0) & (mx1 >= p1) & (mx2 >= p2);
         mask <<= 4;
         mask |= simd_cast(fmask).movemask();
     })
@@ -390,59 +427,98 @@ force_inline long bbox_test_oct(const float o[3], const float inv_d[3], const fl
     return mask;
 }
 
-force_inline long bbox_test_oct(const float o[3], const float inv_d[3], const float t, const cwbvh_node_t &node,
-                                const uint32_t accept_mask, float out_dist[8]) {
-    // Unpack bounds
-    const float ext[3] = {(node.bbox_max[0] - node.bbox_min[0]) / 255.0f,
-                          (node.bbox_max[1] - node.bbox_min[1]) / 255.0f,
-                          (node.bbox_max[2] - node.bbox_min[2]) / 255.0f};
-    alignas(16) float bbox_min[3][8], bbox_max[3][8];
-    alignas(16) uint8_t bitmask[16] = {};
-    for (int i = 0; i < 8; ++i) {
-        bbox_min[0][i] = bbox_min[1][i] = bbox_min[2][i] = -MAX_DIST;
-        bbox_max[0][i] = bbox_max[1][i] = bbox_max[2][i] = MAX_DIST;
-        if (node.ch_bbox_min[0][i] != 0xff || node.ch_bbox_max[0][i] != 0) {
-            bbox_min[0][i] = node.bbox_min[0] + node.ch_bbox_min[0][i] * ext[0];
-            bbox_min[1][i] = node.bbox_min[1] + node.ch_bbox_min[1][i] * ext[1];
-            bbox_min[2][i] = node.bbox_min[2] + node.ch_bbox_min[2][i] * ext[2];
+// One 4-wide group of the CWBVH exponent/mantissa box test; returns the hit mask for the group.
+// LIGHT enables the infinite-box (degenerate encoding) handling needed by the light tree;
+// scene trees never encode degenerate slots (asserted in FlattenCompactBVH_r).
+// WRITE_DIST stores the per-child entry distances (needed when sorting by distance); the
+// direction-ordered compressed-stack traversals don't.
+// adj_inv/orig_term are scalar per axis (REF traces single rays, not packets); they get
+// broadcast to the 4 children of the group below.
+template <bool LIGHT, bool WRITE_DIST>
+force_inline long cwbvh_test_group(const cwbvh_node_t &node, const float adj_inv[3], const float orig_term[3],
+                                   const float t, const int g, float out_dist[8]) {
+    const ivec4 qmin0 = ivec4::load_u8x4(node.ch_bbox_min[0] + g * 4);
+    const ivec4 qmin1 = ivec4::load_u8x4(node.ch_bbox_min[1] + g * 4);
+    const ivec4 qmin2 = ivec4::load_u8x4(node.ch_bbox_min[2] + g * 4);
+    const ivec4 qmax0 = ivec4::load_u8x4(node.ch_bbox_max[0] + g * 4);
+    const ivec4 qmax1 = ivec4::load_u8x4(node.ch_bbox_max[1] + g * 4);
+    const ivec4 qmax2 = ivec4::load_u8x4(node.ch_bbox_max[2] + g * 4);
 
-            bbox_max[0][i] = node.bbox_min[0] + node.ch_bbox_max[0][i] * ext[0];
-            bbox_max[1][i] = node.bbox_min[1] + node.ch_bbox_max[1][i] * ext[1];
-            bbox_max[2][i] = node.bbox_min[2] + node.ch_bbox_max[2][i] * ext[2];
-        }
-        bitmask[i] = node.ch_bitmask[i];
+    fvec4 lo = fvec4(qmin0) * adj_inv[0] + orig_term[0];
+    fvec4 hi = fvec4(qmax0) * adj_inv[0] + orig_term[0];
+    fvec4 tmin = min(lo, hi);
+    fvec4 tmax = max(lo, hi);
+
+    lo = fvec4(qmin1) * adj_inv[1] + orig_term[1];
+    hi = fvec4(qmax1) * adj_inv[1] + orig_term[1];
+    tmin = max(tmin, min(lo, hi));
+    tmax = min(tmax, max(lo, hi));
+
+    lo = fvec4(qmin2) * adj_inv[2] + orig_term[2];
+    hi = fvec4(qmax2) * adj_inv[2] + orig_term[2];
+    tmin = max(tmin, min(lo, hi));
+    tmax = min(tmax, max(lo, hi));
+    tmax *= 1.00000024f;
+
+    if constexpr (LIGHT) {
+        // degenerate slots (the infinite-box encoding) always hit
+        const ivec4 real = ~((qmin0 == ivec4{255}) & (qmax0 == ivec4{0}));
+        tmin = select(real, tmin, fvec4{-MAX_DIST});
+        tmax = select(real, tmax, fvec4{MAX_DIST});
+    }
+
+    const fvec4 fmask = (tmin <= tmax) & (tmin <= t) & (tmax > 0.0f);
+    if constexpr (WRITE_DIST) {
+        tmin.store_to(&out_dist[4 * g], vector_aligned);
+    }
+    return simd_cast(fmask).movemask();
+}
+
+template <bool LIGHT, bool WRITE_DIST = true, typename NodeT>
+force_inline long bbox_test_oct(const float o[3], const float inv_d[3], const float t, const NodeT &node,
+                                const uint32_t accept_mask, float out_dist[8]) {
+    // The 8 slot-filter bytes as two 32-bit halves (single load pair, no stack buffer): light
+    // nodes keep the per-child type bitmask; scene nodes derive validity from meta4 (a zero
+    // meta byte marks an empty slot).
+    uint32_t bm_lo, bm_hi;
+    if constexpr (LIGHT) {
+        memcpy(&bm_lo, node.ch_bitmask, 4);
+        memcpy(&bm_hi, node.ch_bitmask + 4, 4);
+    } else {
+        bm_lo = node.meta4[0];
+        bm_hi = node.meta4[1];
     }
 
     long mask = 0;
 #if VECTORIZE_BBOX_INTERSECTION
-    fvec4 lo, hi, tmin, tmax;
-    UNROLLED_FOR_R(i, 2, { // NOLINT
-        lo = inv_d[0] * (fvec4{&bbox_min[0][4 * i], vector_aligned} - o[0]);
-        hi = inv_d[0] * (fvec4{&bbox_max[0][4 * i], vector_aligned} - o[0]);
-        tmin = min(lo, hi);
-        tmax = max(lo, hi);
+    // CWBVH-style box test: the node's power-of-two quantization step is folded into the
+    // inverse ray direction, so each child plane only needs one FMA from its byte value.
+    // Both scene and light trees store the step exponent in ch_exp (REF light trees are built
+    // with pow2 quantization; infinite children keep the 0xff/0x00 sentinel encoding).
+    // Scalar per axis (single-ray REF); broadcast happens inside cwbvh_test_group.
+    float adj_inv[3];
+    adj_inv[0] = pow2FromExp(node.ch_exp[0]) * inv_d[0];
+    adj_inv[1] = pow2FromExp(node.ch_exp[1]) * inv_d[1];
+    adj_inv[2] = pow2FromExp(node.ch_exp[2]) * inv_d[2];
+    const float orig_term[3] = {(node.bbox_min[0] - o[0]) * inv_d[0], (node.bbox_min[1] - o[1]) * inv_d[1],
+                                (node.bbox_min[2] - o[2]) * inv_d[2]};
 
-        lo = inv_d[1] * (fvec4{&bbox_min[1][4 * i], vector_aligned} - o[1]);
-        hi = inv_d[1] * (fvec4{&bbox_max[1][4 * i], vector_aligned} - o[1]);
-        tmin = max(tmin, min(lo, hi));
-        tmax = min(tmax, max(lo, hi));
-
-        lo = inv_d[2] * (fvec4{&bbox_min[2][4 * i], vector_aligned} - o[2]);
-        hi = inv_d[2] * (fvec4{&bbox_max[2][4 * i], vector_aligned} - o[2]);
-        tmin = max(tmin, min(lo, hi));
-        tmax = min(tmax, max(lo, hi));
-        tmax *= 1.00000024f;
-
-        const fvec4 fmask = (tmin <= tmax) & (tmin <= t) & (tmax > 0.0f);
+    UNROLLED_FOR_R(g, 2, { // NOLINT
         mask <<= 4;
-        mask |= simd_cast(fmask).movemask();
-        tmin.store_to(&out_dist[4 * i], vector_aligned);
+        mask |= (cwbvh_test_group<LIGHT, WRITE_DIST>(node, adj_inv, orig_term, t, g, out_dist));
     }) // NOLINT
 
-    ivec4 temp = ivec4{(const int *)bitmask, vector_aligned};
-    temp = ~cmpeq8(temp & reinterpret_cast<const int &>(accept_mask), ivec4{0});
+    ivec4 temp{int(bm_lo), int(bm_hi), 0, 0};
+    if constexpr (LIGHT) {
+        temp = ~cmpeq8(temp & reinterpret_cast<const int &>(accept_mask), ivec4{0});
+    } else {
+        temp = ~cmpeq8(temp, ivec4{0});
+    }
     mask &= temp.movemask8();
 #else
+    const float step[3] = {pow2FromExp(node.ch_exp[0]), pow2FromExp(node.ch_exp[1]), pow2FromExp(node.ch_exp[2])};
+    alignas(16) float bbox_min[3][8], bbox_max[3][8];
+    unpack_cwbvh_children(node.bbox_min, step, node.ch_bbox_min, node.ch_bbox_max, bbox_min, bbox_max);
     UNROLLED_FOR(i, 8, { // NOLINT
         float lo_x = inv_d[0] * (bbox_min[0][i] - o[0]);
         float hi_x = inv_d[0] * (bbox_max[0][i] - o[0]);
@@ -478,12 +554,28 @@ force_inline long bbox_test_oct(const float o[3], const float inv_d[3], const fl
         }
         tmax *= 1.00000024f;
 
-        out_dist[i] = tmin;
-        mask |= ((tmin <= tmax && tmin <= t && tmax > 0 && (bitmask[i] & accept_mask) != 0) ? 1 : 0) << i;
+        if constexpr (WRITE_DIST) {
+            out_dist[i] = tmin;
+        }
+        bool slot_ok;
+        if constexpr (LIGHT) {
+            slot_ok = (node.ch_bitmask[i] & accept_mask) != 0;
+        } else {
+            slot_ok = cwbvh_meta(node, i) != 0;
+        }
+        mask |= ((tmin <= tmax && tmin <= t && tmax > 0 && slot_ok) ? 1 : 0) << i;
     }) // NOLINT
 #endif
 
     return mask;
+}
+
+// No-distance variant for the direction-ordered compressed-stack traversals (no per-child
+// entry distances are computed or stored).
+template <bool LIGHT, typename NodeT>
+force_inline long bbox_test_oct(const float o[3], const float inv_d[3], const float t, const NodeT &node,
+                                const uint32_t accept_mask) {
+    return bbox_test_oct<LIGHT, false>(o, inv_d, t, node, accept_mask, nullptr);
 }
 
 struct stack_entry_t {
@@ -496,6 +588,69 @@ struct light_stack_entry_t {
     float dist;
     float factor;
 };
+
+// Compressed traversal stack entry (CWBVH paper): for a tested node, node_index holds the
+// node's child_base and pending_mask packs the pending internal children as a visit-order
+// bitmask at bits 8..15 plus the node's internal-child mask (slot order) at bits 0..7, so
+// children resolve as child_base + popc(imask & lowbits(slot)) without reloading the node.
+// Leaf children never enter the stack - they are drained when their parent is visited.
+// pending_mask == 0 marks a node reference that still must be box-tested (root only).
+struct cwbvh_stack_entry_t {
+    uint32_t node_index;
+    uint32_t pending_mask;
+};
+
+// Compressed light stack entry (CWBVH paper, light-tree analogue of cwbvh_stack_entry_t):
+// child_base + pending internal children (visit-order mask at bits 8..15, the node's
+// internal-child mask at bits 0..7) resolve children without reloading the node; leaf
+// lights are drained when the parent is visited. The path's importance factor is kept in
+// the log2 domain: L = -16 * log2(factor) at bits 16..31 and q[slot] holds the per-child
+// quantized increment -16 * log2(importance ratio), so combining a tree level is a single
+// integer add; float factors are reconstructed only at the leaves.
+struct light_cwbvh_stack_entry_t {
+    uint32_t child_base;
+    uint32_t masks_L;
+    uint8_t q[8];
+};
+
+// Encode an importance ratio (0, 1] into the q grid; saturates at 2^-15.94 (grazing
+// importances clamp up - bounded bias, see the golden tests).
+force_inline uint8_t light_factor_q(const float ratio) {
+    const float q = -16.0f * log2f(ratio);
+    return uint8_t(std::clamp(int(q + 0.5f), 0, 255));
+}
+
+force_inline float pow2_int(const int e) {
+    const int32_t bits = (e + 127) << 23;
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+// factor = 2^(-L/16): exponent bitcast + fraction LUT. L is bounded by the tree depth;
+// saturate past the float exponent range (mirrors the float factor under/overflow).
+force_inline float light_factor_decode(const uint32_t L) {
+    static const float frac[16] = {1.0f,      0.957603f, 0.917004f, 0.878459f, 0.841801f, 0.806934f,
+                                   0.773763f, 0.742217f, 0.712243f, 0.683772f, 0.656720f, 0.631027f,
+                                   0.606614f, 0.583414f, 0.561384f, 0.540482f};
+    const int e = int(L >> 4);
+    if (e >= 127) {
+        return 0.0f;
+    }
+    return pow2_int(-e) * frac[L & 15u];
+}
+
+// 1.0f / factor for the decoded domain (EvalTriLightFactor's return value).
+force_inline float light_factor_recip(const uint32_t L) {
+    static const float frac_inv[16] = {1.0f,      1.044274f, 1.090508f, 1.138362f, 1.187877f, 1.239120f,
+                                       1.292397f, 1.347793f, 1.405423f, 1.465382f, 1.527752f, 1.592627f,
+                                       1.660101f, 1.730295f, 1.803312f, 1.879302f};
+    const int e = int(L >> 4);
+    if (e >= 128) {
+        return FLT_MAX;
+    }
+    return pow2_int(e) * frac_inv[L & 15u];
+}
 
 template <int StackSize, typename T = stack_entry_t> struct TraversalStack {
     T stack[StackSize];
@@ -693,6 +848,27 @@ void create_tbn(const fvec4 &N, fvec4 &out_T, fvec4 &out_B) {
     out_B = cross(N, out_T);
 }
 
+float concentric_disk(const fvec2 &u, fvec2 &out_dir) {
+    const fvec2 s = 2.0f * u - fvec2{1.0f, 1.0f};
+
+    // s == (0, 0) exactly (u == (0.5, 0.5)) would divide by zero; any direction is valid there
+    float theta, r;
+    if (fabsf(s.get<0>()) > fabsf(s.get<1>())) {
+        r = s.get<0>();
+        theta = 0.25f * PI * (s.get<1>() / (s.get<0>() != 0.0f ? s.get<0>() : 1.0f));
+    } else {
+        r = s.get<1>();
+        theta = 0.5f * PI - 0.25f * PI * (s.get<0>() / (s.get<1>() != 0.0f ? s.get<1>() : 1.0f));
+    }
+
+    // r is signed (that is how the square's left half reaches -x): the disk point is r*(cos,sin), so the
+    // sign belongs to the direction, not the radius, or callers that use only the direction flip azimuth
+    const fvec2 sincos_theta = portable_sincos(theta);
+    const float sign = (r < 0.0f) ? -1.0f : 1.0f;
+    out_dir = fvec2{sign * sincos_theta.get<1>(), sign * sincos_theta.get<0>()}; // (cos, sin)
+    return fabsf(r);
+}
+
 fvec4 map_to_cone(float r1, float r2, fvec4 N, float radius) {
     const fvec2 offset = 2.0f * fvec2(r1, r2) - fvec2(1.0f);
     if (offset.get<0>() == 0.0f && offset.get<1>() == 0.0f) {
@@ -872,6 +1048,11 @@ force_inline fvec4 approx_acos(fvec4 x) {
     return negate * PI + ret;
 }
 
+// oct8 n_oct quantization angular error is ~0.011 rad; the cull must clear it to stay conservative
+static constexpr float OCT8_CULL_MARGIN = 0.02f;
+// grazing-weight floor: guards grazing importance collapsing to exactly 0; measured floor 0 vs 0.05 is golden-neutral
+static constexpr float GRAZE_W_FLOOR = 0.05f;
+
 float calc_lnode_importance(const light_bvh_node_t &n, const fvec4 &P) {
     float mul = 1.0f, v_len2 = 1.0f;
     if (n.bbox_min[0] > -MAX_DIST) { // check if this is a local light
@@ -960,6 +1141,60 @@ force_inline std::array<fvec4, 2> decode_cosines(const uvec4 &val) {
     return ret;
 }
 
+// 8-bit packed variants (compact light tree: axis is an oct pair, cos_omega_ne a cos pair)
+force_inline fvec4 decode_oct_dir8(const uint16_t oct) {
+    fvec4 ret = 0.0f;
+    ret.set<0>(-1.0f + 2.0f * float((oct >> 8) & 0xff) / 255.0f);
+    ret.set<1>(-1.0f + 2.0f * float(oct & 0xff) / 255.0f);
+    ret.set<2>(1.0f - fabsf(ret.get<0>()) - fabsf(ret.get<1>()));
+    if (ret.get<2>() < 0.0f) {
+        const float temp = ret.get<0>();
+        ret.set<0>((1.0f - fabsf(ret.get<1>())) * copysignf(1.0f, temp));
+        ret.set<1>((1.0f - fabsf(temp)) * copysignf(1.0f, ret.get<1>()));
+    }
+    return normalize(ret);
+}
+
+force_inline std::array<fvec4, 3> decode_oct_dir8(const ivec4 &oct) {
+    const ivec4 x = (oct >> 8) & 0xff;
+    const ivec4 y = oct & 0xff;
+    std::array<fvec4, 3> out_dir;
+    out_dir[0] = -1.0f + 2.0f * fvec4(x) / 255.0f;
+    out_dir[1] = -1.0f + 2.0f * fvec4(y) / 255.0f;
+    out_dir[2] = 1.0f - abs(out_dir[0]) - abs(out_dir[1]);
+    const fvec4 temp = out_dir[0];
+    where(out_dir[2] < 0.0f, out_dir[0]) = (1.0f - abs(out_dir[1])) * copysign(1.0f, temp);
+    where(out_dir[2] < 0.0f, out_dir[1]) = (1.0f - abs(temp)) * copysign(1.0f, out_dir[1]);
+    normalize(out_dir);
+    return out_dir;
+}
+
+force_inline std::array<fvec4, 2> decode_cosines8(const ivec4 &val) {
+    const ivec4 a = (val >> 8) & 0xff;
+    const ivec4 b = val & 0xff;
+    std::array<fvec4, 2> ret;
+    ret[0] = 2.0f * (fvec4(a) / 254.0f) - 1.0f;
+    ret[1] = 2.0f * (fvec4(b) / 254.0f) - 1.0f;
+    return ret;
+}
+
+// Child flux of the compact light tree: 8-bit fraction of the parent's flux, cube-coded
+force_inline fvec4 decode_flux(const uint8_t *p) {
+    const fvec4 v = fvec4(ivec4::load_u8x4(p)) * (1.0f / 255.0f);
+    return v * v * v;
+}
+
+// Origin normal for light-tree culling: bit16 validity + Ray::EncodeOctDir8 oct8 pair; 0 (zero-initialized ray) = cull
+// disabled
+uint32_t encode_n_oct(const fvec4 &N) {
+    const float sum = fabsf(N.get<0>()) + fabsf(N.get<1>()) + fabsf(N.get<2>());
+    return sum > 0.0f ? 0x10000u | Ray::EncodeOctDir8(value_ptr(N)) : 0u;
+}
+
+fvec4 decode_n_oct(const uint32_t n_oct) {
+    return n_oct != 0u ? decode_oct_dir8(uint16_t(n_oct & 0xffffu)) : fvec4(0.0f);
+}
+
 void calc_lnode_importance(const light_wbvh_node_t &n, const fvec4 &P, float importance[8]) {
     for (int i = 0; i < 8; i += 4) {
         fvec4 mul = 1.0f, v_len2 = 1.0f;
@@ -1006,32 +1241,24 @@ void calc_lnode_importance(const light_wbvh_node_t &n, const fvec4 &P, float imp
     }
 }
 
-void calc_lnode_importance(const light_cwbvh_node_t &n, const fvec4 &P, float importance[8]) {
+void calc_lnode_importance(const light_cwbvh_node_t &n, const fvec4 &P, const fvec4 &N, float importance[8]) {
     alignas(16) float bbox_min[3][8], bbox_max[3][8];
-    { // Unpack bounds
-        const float ext[3] = {(n.bbox_max[0] - n.bbox_min[0]) / 255.0f, (n.bbox_max[1] - n.bbox_min[1]) / 255.0f,
-                              (n.bbox_max[2] - n.bbox_min[2]) / 255.0f};
-        for (int i = 0; i < 8; ++i) {
-            bbox_min[0][i] = bbox_min[1][i] = bbox_min[2][i] = -MAX_DIST;
-            bbox_max[0][i] = bbox_max[1][i] = bbox_max[2][i] = MAX_DIST;
-            if (n.ch_bbox_min[0][i] != 0xff || n.ch_bbox_max[0][i] != 0) {
-                bbox_min[0][i] = n.bbox_min[0] + n.ch_bbox_min[0][i] * ext[0];
-                bbox_min[1][i] = n.bbox_min[1] + n.ch_bbox_min[1][i] * ext[1];
-                bbox_min[2][i] = n.bbox_min[2] + n.ch_bbox_min[2][i] * ext[2];
-
-                bbox_max[0][i] = n.bbox_min[0] + n.ch_bbox_max[0][i] * ext[0];
-                bbox_max[1][i] = n.bbox_min[1] + n.ch_bbox_max[1][i] * ext[1];
-                bbox_max[2][i] = n.bbox_min[2] + n.ch_bbox_max[2][i] * ext[2];
-            }
-        }
-    }
+    const float step[3] = {pow2FromExp(n.ch_exp[0]), pow2FromExp(n.ch_exp[1]), pow2FromExp(n.ch_exp[2])};
+    const bool has_n = fabsf(N.get<0>()) + fabsf(N.get<1>()) + fabsf(N.get<2>()) > 0.0f;
 
     for (int i = 0; i < 8; i += 4) {
-        fvec4 imp = fvec4{&n.flux[i], vector_aligned};
+        fvec4 imp = decode_flux(&n.flux[i]);
+        if (simd_cast(imp != 0.0f).all_zeros()) {
+            // no flux in this group: importance is zero regardless of the bounds - skip the unpack
+            imp.store_to(&importance[i], vector_aligned);
+            continue;
+        }
+        // Unpack bounds per group (pow2 step, same encoding as the box test)
+        unpack_cwbvh_child_group(n.bbox_min, step, n.ch_bbox_min, n.ch_bbox_max, i / 4, bbox_min, bbox_max);
 
         const ivec4 mask = simd_cast(fvec4{&bbox_min[0][i], vector_aligned} > -MAX_DIST);
         if (mask.not_all_zeros()) {
-            const std::array<fvec4, 3> axis = decode_oct_dir(uvec4{&n.axis[i], vector_aligned});
+            const std::array<fvec4, 3> axis = decode_oct_dir8(ivec4::load_u16x4(&n.axis[i]));
             const fvec4 ext[3] = {fvec4{&bbox_max[0][i], vector_aligned} - fvec4{&bbox_min[0][i], vector_aligned},
                                   fvec4{&bbox_max[1][i], vector_aligned} - fvec4{&bbox_min[1][i], vector_aligned},
                                   fvec4{&bbox_max[2][i], vector_aligned} - fvec4{&bbox_min[2][i], vector_aligned}};
@@ -1055,7 +1282,7 @@ void calc_lnode_importance(const light_cwbvh_node_t &n, const fvec4 &P, float im
             where(dist2 < extent * extent, cos_omega_b) = -1.0f;
             const fvec4 sin_omega_b = sqrt(1.0f - cos_omega_b * cos_omega_b);
 
-            const std::array<fvec4, 2> cos_omega_ne = decode_cosines(uvec4{&n.cos_omega_ne[i], vector_aligned});
+            const std::array<fvec4, 2> cos_omega_ne = decode_cosines8(ivec4::load_u16x4(&n.cos_omega_ne[i]));
             const fvec4 sin_omega_n = sqrt(1.0f - cos_omega_ne[0] * cos_omega_ne[0]);
 
             const fvec4 cos_omega_x = cos_sub_clamped(sin_omega_w, cos_omega_w, sin_omega_n, cos_omega_ne[0]);
@@ -1065,6 +1292,21 @@ void calc_lnode_importance(const light_cwbvh_node_t &n, const fvec4 &P, float im
             fvec4 mul = 0.0f;
             where(cos_omega > cos_omega_ne[1], mul) = (cos_omega / v_len2);
             where(mask, imp) = (imp * mul);
+
+            // grazing weight: cos(min footprint angle) on the child's bounding sphere; the plane-support test
+            // with the oct8 margin does the culling. N == 0 disables (IAL / gate-off lanes)
+            if (has_n) {
+                const fvec4 cos_i = 0.0f - (N.get<0>() * wi[0] + N.get<1>() * wi[1] + N.get<2>() * wi[2]);
+                const fvec4 sin_i = sqrt(max(1.0f - cos_i * cos_i, 0.0f));
+                fvec4 w = cos_sub_clamped(sin_i, cos_i, sin_omega_b, cos_omega_b);
+                where(cos_i >= cos_omega_b, w) = 1.0f;
+                where(mask, imp) = imp * max(w, fvec4(GRAZE_W_FLOOR));
+                const fvec4 plane_back =
+                    N.get<0>() * (pc[0] - P.get<0>()) + N.get<1>() * (pc[1] - P.get<1>()) +
+                    N.get<2>() * (pc[2] - P.get<2>()) +
+                    0.5f * (ext[0] * fabsf(N.get<0>()) + ext[1] * fabsf(N.get<1>()) + ext[2] * fabsf(N.get<2>()));
+                where(mask & simd_cast(plane_back < -OCT8_CULL_MARGIN * (dist + 2.0f * extent)), imp) = 0.0f;
+            }
         }
         imp.store_to(&importance[i], vector_aligned);
     }
@@ -1274,6 +1516,18 @@ float portable_acosf(float x) {
     }
 }
 
+// atan2 for arbitrary y (odd in y) via portable_asinf (shared polynomial family); (0,0) -> 0
+float portable_atan2f(float y, float x) {
+    const float ay = fabsf(y);
+    const float r = sqrtf(x * x + ay * ay);
+    if (r == 0.0f)
+        return 0.0f;
+    const float ax = fabsf(x);
+    const float h = (ay <= ax) ? portable_asinf(ay / r) : (PI / 2) - portable_asinf(ax / r);
+    const float res = (x >= 0.0f) ? h : (PI - h);
+    return y >= 0.0f ? res : -res;
+}
+
 // Equivalent to acosf(dot(a, b)), but more numerically stable
 // Taken from PBRT source code
 force_inline float angle_between(const fvec4 &v1, const fvec4 &v2) {
@@ -1284,12 +1538,96 @@ force_inline float angle_between(const fvec4 &v1, const fvec4 &v2) {
     }
 }
 
-force_inline float tan_angle(const fvec4 &a, const fvec4 &b) { return safe_div(length(cross(a, b)), dot(a, b)); }
+// guard is semantic, not exception-only: dot == +-0 must clamp, else spread_attenuation gets -inf -> inf attenuation
+// (REF form: FLT_MAX stub, not a quotient - bit-identical inline of the old safe_div)
+force_inline float tan_angle(const fvec4 &a, const fvec4 &b) {
+    const float d = dot(a, b);
+    return d != 0.0f ? (length(cross(a, b)) / d) : FLT_MAX;
+}
 
 float spread_attenuation(const fvec4 &D, const fvec4 &light_fwd, const float tan_half_spread,
                          const float spread_normalization) {
     const float tan_a = tan_angle(-D, light_fwd);
     return fmaxf((tan_half_spread - tan_a) * spread_normalization, 0.0f);
+}
+
+bool spread_clamp_rect(const fvec4 &P, const float tan_half_spread, fvec4 &pos, fvec4 &u, fvec4 &v, float &area) {
+    const fvec4 fwd = normalize(cross(u, v));
+    const float len_u = length(u), len_v = length(v);
+    const fvec4 un = u * (1.0f / len_u), vn = v * (1.0f / len_v);
+    const float t = dot(fwd, P - pos);
+    const fvec4 closest = P - t * fwd;
+    const float r = t * tan_half_spread;
+    const float su = dot(un, closest - pos), sv = dot(vn, closest - pos);
+    const float min_u = fmaxf(su - r, -0.5f * len_u), max_u = fminf(su + r, 0.5f * len_u);
+    const float min_v = fmaxf(sv - r, -0.5f * len_v), max_v = fminf(sv + r, 0.5f * len_v);
+    if (min_u >= max_u || min_v >= max_v)
+        return false;
+    const float lu = max_u - min_u, lv = max_v - min_v;
+    pos = pos + un * (0.5f * (min_u + max_u)) + vn * (0.5f * (min_v + max_v));
+    u = un * lu;
+    v = vn * lv;
+    area = lu * lv;
+    return true;
+}
+
+int spread_clamp_disk(const fvec4 &P, const float tan_half_spread, fvec4 &pos, fvec4 &u, fvec4 &v, float &area) {
+    const fvec4 fwd = normalize(cross(u, v));
+    const float len_u = length(u), len_v = length(v);
+    const fvec4 un = u * (1.0f / len_u), vn = v * (1.0f / len_v);
+    const float t = dot(fwd, P - pos);
+    const fvec4 closest = P - t * fwd;
+    const float r = t * tan_half_spread;
+    if (r <= 0.0f)
+        return 0;
+    bool sample_spread = false;
+    if (len_u == len_v) {
+        const float rr = 0.5f * len_u;
+        const fvec4 off = pos - closest;
+        const float dist = length(off);
+        if (dist >= rr + r)
+            return 0;
+        sample_spread = (dist <= fabsf(rr - r)) && (r < rr);
+        if (dist > fabsf(rr - r)) {
+            const float lu = rr + r - dist;
+            // lens bounding-box transverse extent: chord through both circle centers' frame
+            const float lv = (fabsf(sqr(rr) - sqr(r)) >= sqr(dist))
+                                 ? 2.0f * fminf(rr, r)
+                                 : sqrtf(fmaxf(sqr(2.0f * r) - sqr(dist + (sqr(r) - sqr(rr)) / dist), 0.0f));
+            if (lu * lv < fminf(PI * rr * rr, PI * r * r)) {
+                const fvec4 au = off * (1.0f / dist), av = cross(fwd, au);
+                pos = 0.5f * (pos + closest + au * (r - rr));
+                u = au * lu;
+                v = av * lv;
+                area = lu * lv;
+                return 3;
+            }
+            sample_spread = (PI * r * r < PI * rr * rr);
+        }
+    } else {
+        const float su = dot(un, closest - pos), sv = dot(vn, closest - pos);
+        const float min_u = fmaxf(su - r, -0.5f * len_u), max_u = fminf(su + r, 0.5f * len_u);
+        const float min_v = fmaxf(sv - r, -0.5f * len_v), max_v = fminf(sv + r, 0.5f * len_v);
+        if (min_u >= max_u || min_v >= max_v)
+            return 0;
+        const float lu = max_u - min_u, lv = max_v - min_v;
+        if (lu * lv < fminf(0.25f * PI * len_u * len_v, PI * r * r)) {
+            pos = pos + un * (0.5f * (min_u + max_u)) + vn * (0.5f * (min_v + max_v));
+            u = un * lu;
+            v = vn * lv;
+            area = lu * lv;
+            return 3;
+        }
+        sample_spread = (PI * r * r < 0.25f * PI * len_u * len_v);
+    }
+    if (sample_spread) {
+        pos = pos + un * dot(un, closest - pos) + vn * dot(vn, closest - pos);
+        u = un * (2.0f * r);
+        v = vn * (2.0f * r);
+        area = PI * r * r;
+        return 2;
+    }
+    return 1;
 }
 
 } // namespace Ref
@@ -1321,27 +1659,29 @@ float Ray::Ref::SampleSphericalRectangle(const fvec4 &P, const fvec4 &light_pos,
     // compute internal angles (gamma_i)
     const fvec4 diff = fvec4{x0, y1, x1, y0} - fvec4{x1, y0, x0, y1};
     fvec4 nz = fvec4{y0, x1, y1, x0} * diff;
-    nz = nz / sqrt(z0 * z0 * diff * diff + nz * nz);
-    const float g0 = portable_acosf(clamp(-nz.get<0>() * nz.get<1>(), -1.0f, 1.0f));
-    const float g1 = portable_acosf(clamp(-nz.get<1>() * nz.get<2>(), -1.0f, 1.0f));
-    const float g2 = portable_acosf(clamp(-nz.get<2>() * nz.get<3>(), -1.0f, 1.0f));
-    const float g3 = portable_acosf(clamp(-nz.get<3>() * nz.get<0>(), -1.0f, 1.0f));
+    nz = nz / sqrt(max(z0 * z0 * diff * diff + nz * nz, FLT_EPS));
+    const float g0 = portable_asinf(clamp(-nz.get<0>() * nz.get<1>(), -1.0f, 1.0f));
+    const float g1 = portable_asinf(clamp(-nz.get<1>() * nz.get<2>(), -1.0f, 1.0f));
+    const float g2 = portable_asinf(clamp(-nz.get<2>() * nz.get<3>(), -1.0f, 1.0f));
+    const float g3 = portable_asinf(clamp(-nz.get<3>() * nz.get<0>(), -1.0f, 1.0f));
     // compute predefined constants
     const float b0 = nz.get<0>();
     const float b1 = nz.get<2>();
     const float b0sq = b0 * b0;
-    const float k = 2 * PI - g2 - g3;
-    // compute solid angle from internal angles
-    const float area = g0 + g1 - k;
-    if (area <= SPHERICAL_AREA_THRESHOLD) {
+    // -sum(gamma_asin): acos form subtracts 2*PI from four near-PI/2 angles -> cancellation near the gate
+    const float area = -(g0 + g1 + g2 + g3);
+    // all-|nz| saturated -> grazing (z0 << edge dists): angle algebra garbage even above the area gate
+    if (!(area > SPHERICAL_AREA_THRESHOLD) ||
+        fminf(fminf(fminf(sqr(nz.get<0>()), sqr(nz.get<1>())), sqr(nz.get<2>())), sqr(nz.get<3>())) > 0.99999f) {
         return 0.0f;
     }
 
     if (out_p) {
         // compute cu
-        const float au = Xi.get<0>() * area + k;
+        // au = r*area + g2 + g3 is the old (r*area + 2*PI - g2_acos - g3_acos) - PI: sin/cos flip sign, hence + b1
+        const float au = Xi.get<0>() * area + g2 + g3;
         const fvec2 sincos_au = portable_sincos(au);
-        const float fu = safe_div((sincos_au.get<1>() * b0 - b1), sincos_au.get<0>());
+        const float fu = (sincos_au.get<1>() * b0 + b1) / sincos_au.get<0>();
         float cu = 1.0f / sqrtf(fu * fu + b0sq) * (fu > 0.0f ? 1.0f : -1.0f);
         cu = clamp(cu, -1.0f, 1.0f);
         // compute xu
@@ -1371,6 +1711,12 @@ float Ray::Ref::SampleSphericalTriangle(const fvec4 &P, const fvec4 &p1, const f
     // Setup spherical triangle
     const fvec4 A = normalize(p1 - P), B = normalize(p2 - P), C = normalize(p3 - P);
 
+    // duplicated projected vertices (dup pos or P collinear with an edge) degrade the angle algebra
+    // (area becomes a garbage passing angle) and make the s/t divisions hit exact 0/0
+    if (dot(A, B) >= 1.0f || dot(A, C) >= 1.0f || dot(B, C) >= 1.0f) {
+        return 0.0f;
+    }
+
     // calculate internal angles of spherical triangle: alpha, beta and gamma
     const fvec4 BA = orthogonalize(A, B - A);
     const fvec4 CA = orthogonalize(A, C - A);
@@ -1383,8 +1729,13 @@ float Ray::Ref::SampleSphericalTriangle(const fvec4 &P, const fvec4 &p1, const f
     const float beta = angle_between(AB, CB);
     const float gamma = angle_between(BC, AC);
 
-    const float area = alpha + beta + gamma - PI;
-    if (area <= SPHERICAL_AREA_THRESHOLD) {
+    // solid angle: atan2 form; when P ~ in the light plane num/den are cancellation residue -> keep the (exact) excess
+    // form
+    const float num = fabsf(dot(A, cross(B, C)));
+    const float den = 1.0f + dot(A, B) + dot(B, C) + dot(A, C);
+    const float excess = alpha + beta + gamma - PI;
+    const float area = (num * num + den * den >= 1e-6f) ? 2.0f * portable_atan2f(num, den) : excess;
+    if (!(area > SPHERICAL_AREA_THRESHOLD)) { // NaN-safe: degenerate vertex trees fall back to area sampling
         return 0.0f;
     }
 
@@ -1409,16 +1760,20 @@ float Ray::Ref::SampleSphericalTriangle(const fvec4 &P, const fvec4 &p1, const f
 
         // Compute the s coordinate as normalized arc length from A to C_s
         const float denom = ((v * p + u * q) * sincos_alpha.get<0>());
+        // exact-zero denoms (coplanar/edge degenerates) do occur here: inf denom reproduces the old guarded quotient
         const float s =
-            safe_div(1.0f, b) *
-            portable_acosf(clamp(safe_div(((v * q - u * p) * sincos_alpha.get<1>() - v), denom), -1.0f, 1.0f));
+            (1.0f / b) *
+            portable_acosf(
+                clamp(((v * q - u * p) * sincos_alpha.get<1>() - v) / (denom != 0.0f ? denom : INFINITY), -1.0f, 1.0f));
 
         // Compute the third vertex of the sub - triangle
         const fvec4 C_s = slerp(A, C, s);
 
         // Compute the t coordinate using C_s and Xi[1]
         const float denom2 = portable_acosf(clamp(dot(C_s, B), -1.0f, 1.0f));
-        const float t = safe_div(portable_acosf(clamp(1.0f - Xi.get<1>() * (1.0f - dot(C_s, B)), -1.0f, 1.0f)), denom2);
+        // C_s landing on B gives denom2 == 0 with an always-0 numerator: inf denom keeps it out of 0/0
+        const float t = portable_acosf(clamp(1.0f - Xi.get<1>() * (1.0f - dot(C_s, B)), -1.0f, 1.0f)) /
+                        (denom2 != 0.0f ? denom2 : INFINITY);
 
         // Construct the corresponding point on the sphere.
         (*out_dir) = slerp(B, C_s, t);
@@ -1507,7 +1862,7 @@ void Ray::Ref::GeneratePrimaryRays(const camera_t &cam, const rect_t &rect, cons
                 const fvec2 lens_rand = get_scrambled_2d_rand(RAND_DIM_LENS, rand_hash, iteration - 1, rand_seq);
 
                 offset = 2.0f * lens_rand - fvec2{1.0f, 1.0f};
-                if (offset.get<0>() != 0.0f && offset.get<1>() != 0.0f) {
+                if (offset.get<0>() != 0.0f || offset.get<1>() != 0.0f) {
                     float theta, r;
                     if (fabsf(offset.get<0>()) > fabsf(offset.get<1>())) {
                         r = offset.get<0>();
@@ -1542,6 +1897,7 @@ void Ray::Ref::GeneratePrimaryRays(const camera_t &cam, const rect_t &rect, cons
                 out_r.o[j] = _origin[j] + _d[j] * clip_start;
                 out_r.d[j] = _d[j];
                 out_r.c[j] = 1.0f;
+                out_r.fw[j] = 1.0f;
             }
 
             // air ior is implicit
@@ -1582,6 +1938,7 @@ void Ray::Ref::SampleMeshInTextureSpace(const int iteration, const int obj_index
 
             out_ray.xy = (x << 16) | y;
             out_ray.c[0] = out_ray.c[1] = out_ray.c[2] = 1.0f;
+            out_ray.fw[0] = out_ray.fw[1] = out_ray.fw[2] = 1.0f;
             out_inter.v = -1.0f;
         }
     }
@@ -1677,9 +2034,27 @@ void Ray::Ref::SampleMeshInTextureSpace(const int iteration, const int obj_index
     }
 }
 
-int Ray::Ref::SortRays_CPU(Span<ray_data_t> rays, const float root_min[3], const float cell_size[3],
-                           uint32_t *hash_values, uint32_t *scan_values, ray_chunk_t *chunks,
-                           ray_chunk_t *chunks_temp) {
+int Ray::Ref::GatherRays(Span<const ray_data_t> rays, const uint32_t perm[], Span<ray_data_t> out_rays) {
+    // out_rays[i] = rays[perm[i]]: the sorted order is materialized here, in one pass over the index map
+    assert(uint32_t(out_rays.size()) <= uint32_t(rays.size()));
+    for (uint32_t i = 0; i < uint32_t(out_rays.size()); ++i) {
+        out_rays[i] = rays[perm[i]];
+    }
+    return int(out_rays.size());
+}
+
+int Ray::Ref::GatherHits(Span<const hit_data_t> inters, const uint32_t perm[], Span<hit_data_t> out_inters) {
+    // hits carry no self-index, so shading pairs them with rays purely by slot: same perm as GatherRays
+    assert(uint32_t(out_inters.size()) <= uint32_t(inters.size()));
+    for (uint32_t i = 0; i < uint32_t(out_inters.size()); ++i) {
+        out_inters[i] = inters[perm[i]];
+    }
+    return int(out_inters.size());
+}
+
+int Ray::Ref::SortRays_CPU(Span<const ray_data_t> rays, const float root_min[3], const float cell_size[3],
+                           uint32_t hash_values[], uint32_t scan_values[], ray_chunk_t chunks[],
+                           ray_chunk_t chunks_temp[]) {
     // From "Fast Ray Sorting and Breadth-First Packet Traversal for GPU Ray Tracing" [2010]
 
     // compute ray hash values
@@ -1701,7 +2076,8 @@ int Ray::Ref::SortRays_CPU(Span<ray_data_t> rays, const float root_min[3], const
 
     radix_sort(&chunks[0], &chunks[0] + chunks_count, &chunks_temp[0]);
 
-    // decompress sorted spans
+    // decompress sorted spans into the index map: scan_values[dest] = source index. The rays themselves are
+    // never reordered here; hash_values keep their unsorted order (the perm survives the sort).
     size_t counter = 0;
     for (uint32_t i = 0; i < chunks_count; ++i) {
         for (uint32_t j = 0; j < chunks[i].size; j++) {
@@ -1709,23 +2085,17 @@ int Ray::Ref::SortRays_CPU(Span<ray_data_t> rays, const float root_min[3], const
         }
     }
 
-    // reorder rays
-    for (uint32_t i = 0; i < uint32_t(rays.size()); ++i) {
-        uint32_t j;
-        while (i != (j = scan_values[i])) {
-            const uint32_t k = scan_values[j];
-            std::swap(rays[j], rays[k]);
-            std::swap(scan_values[i], scan_values[j]);
-        }
-    }
-
+    assert(counter == uint32_t(rays.size()));
     return int(rays.size());
 }
 
-int Ray::Ref::SortRays_GPU(Span<ray_data_t> rays, const float root_min[3], const float cell_size[3],
-                           uint32_t *hash_values, int *head_flags, uint32_t *scan_values, ray_chunk_t *chunks,
-                           ray_chunk_t *chunks_temp, uint32_t *skeleton) {
+int Ray::Ref::SortRays_GPU(Span<const ray_data_t> rays, const float root_min[3], const float cell_size[3],
+                           uint32_t hash_values[], int head_flags[], uint32_t scan_values[], ray_chunk_t chunks[],
+                           ray_chunk_t chunks_temp[], uint32_t skeleton[]) {
     // From "Fast Ray Sorting and Breadth-First Packet Traversal for GPU Ray Tracing" [2010]
+    if (rays.empty()) {
+        return 0;
+    }
 
     // compute ray hash values
     for (uint32_t i = 0; i < uint32_t(rays.size()); ++i) {
@@ -1784,7 +2154,8 @@ int Ray::Ref::SortRays_GPU(Span<ray_data_t> rays, const float root_min[3], const
         head_flags[scan_values[i]] = 1;
     }
 
-    { // perform a segmented scan on skeleton array
+    { // segmented scan of the skeleton array yields the index map: scan_values[dest] = source index
+      // (chunk heads seed the sum with the source base, the rest count up by 1) - GatherRays applies it
         uint32_t cur_sum = 0;
         for (uint32_t i = 0; i < uint32_t(rays.size()); ++i) {
             if (head_flags[i]) {
@@ -1795,16 +2166,7 @@ int Ray::Ref::SortRays_GPU(Span<ray_data_t> rays, const float root_min[3], const
         }
     }
 
-    // reorder rays
-    for (uint32_t i = 0; i < uint32_t(rays.size()); ++i) {
-        uint32_t j;
-        while (i != (j = scan_values[i])) {
-            const uint32_t k = scan_values[j];
-            std::swap(rays[j], rays[k]);
-            std::swap(scan_values[i], scan_values[j]);
-        }
-    }
-
+    // Rays are never reordered here - hash_values keep their unsorted order and GatherRays applies the map.
     return int(rays.size());
 }
 
@@ -2799,6 +3161,412 @@ bool Ray::Ref::Traverse_BLAS_WithStack_AnyHit(const float ro[3], const float rd[
     return false;
 }
 
+bool Ray::Ref::Traverse_TLAS_WithStack_ClosestHit(const float ro[3], const float rd[3], const uint32_t ray_flags,
+                                                  const cwbvh_node_t *nodes, uint32_t root_index,
+                                                  const uint32_t *leaf_prims, const mesh_instance_t *mesh_instances,
+                                                  const mtri_accel_t *mtris, const uint32_t *tri_indices,
+                                                  hit_data_t &inter) {
+    bool res = false;
+
+    float inv_d[3];
+    safe_invert(rd, inv_d);
+
+    const uint32_t flip_bits = (rd[0] < 0.0f ? 1u : 0u) | (rd[1] < 0.0f ? 2u : 0u) | (rd[2] < 0.0f ? 4u : 0u);
+    // branchless XOR-permutation gates for the visit-order mask swizzle (see TRAVERSE below)
+    const uint32_t f0 = 0u - (flip_bits & 1u), f1 = 0u - ((flip_bits >> 1) & 1u), f2 = 0u - ((flip_bits >> 2) & 1u);
+
+    TraversalStack<MAX_STACK_SIZE, cwbvh_stack_entry_t> st;
+    st.push(root_index, 0u);
+
+    while (!st.empty()) {
+        const cwbvh_stack_entry_t cur = st.pop();
+        uint32_t node_ref = cur.node_index;
+
+        if (cur.pending_mask != 0) {
+            // resume a tested node: bsf picks the nearest pending internal child, popc
+            // addresses it from child_base - no node reload, no box re-test
+            const uint32_t imask = cur.pending_mask & 0xFFu;
+            const uint32_t vmask = cur.pending_mask >> 8;
+            const long k = GetFirstBit(vmask);
+            const uint32_t slot = uint32_t(k) ^ flip_bits;
+            const uint32_t rest = vmask & ~(1u << k);
+            if (rest != 0) {
+                st.push(cur.node_index, (rest << 8) | imask);
+            }
+            node_ref = cur.node_index + popc8(imask & ((1u << slot) - 1u));
+        }
+
+    TRAVERSE:
+        if ((node_ref & LEAF_NODE_BIT) == 0) {
+            const cwbvh_node_t &n = nodes[node_ref];
+            const long mask = bbox_test_oct<false>(ro, inv_d, inter.t, n, 0x01010101u /* accept_mask */);
+            if (mask == 0) {
+                continue;
+            }
+            const uint32_t imask = cwbvh_internal_mask(n);
+            // drain the hit leaf children right away (reference kernel's triangle drain):
+            // meta4 gives each leaf's rank into the parent's contiguous leaf_prims block
+            for (uint32_t lm = uint32_t(mask) & ~imask; lm != 0;) {
+                const long i = GetFirstBit(lm);
+                lm &= ~(1u << i);
+                const uint32_t meta = (n.meta4[i >> 2] >> (8 * (i & 3))) & 0xFFu;
+                const uint32_t prim_ref = leaf_prims[n.prim_base + (meta & 0x3Fu)];
+                const uint32_t prim_index = prim_ref & PRIM_INDEX_BITS;
+                const mesh_instance_t &mi = mesh_instances[prim_index];
+                if ((mi.ray_visibility & ray_flags) == 0) {
+                    continue;
+                }
+                float _ro[3], _rd[3];
+                TransformRay(ro, rd, mi.inv_xform, _ro, _rd);
+                float _inv_d[3];
+                safe_invert(_rd, _inv_d);
+                res |= Traverse_BLAS_WithStack_ClosestHit(_ro, _rd, _inv_d, nodes, mi.node_index, mtris,
+                                                          int(prim_index), inter);
+            }
+            // internal children: swizzle the hit mask into visit order (index XOR with the
+            // direction sign bits = three conditional bit-pair swaps, branchless), descend
+            // into the nearest one and push the rest as one compressed entry
+            const uint32_t internal_hits = uint32_t(mask) & imask;
+            if (internal_hits == 0) {
+                continue;
+            }
+            uint32_t m = internal_hits;
+            uint32_t d = ((m >> 1) ^ m) & 0x55u & f0;
+            m ^= d | (d << 1);
+            d = ((m >> 2) ^ m) & 0x33u & f1;
+            m ^= d | (d << 2);
+            d = ((m >> 4) ^ m) & 0x0Fu & f2;
+            m ^= d | (d << 4);
+            const long k = GetFirstBit(m);
+            const uint32_t slot = uint32_t(k) ^ flip_bits;
+            const uint32_t rest = m & ~(1u << k);
+            if (rest != 0) {
+                st.push(cwbvh_child_base(n), (rest << 8) | imask);
+            }
+            node_ref = cwbvh_internal_child(n, slot);
+            goto TRAVERSE;
+        } else {
+            const uint32_t prim_index = (node_ref & PRIM_INDEX_BITS);
+
+            const mesh_instance_t &mi = mesh_instances[prim_index];
+            if ((mi.ray_visibility & ray_flags) == 0) {
+                continue;
+            }
+
+            float _ro[3], _rd[3];
+            TransformRay(ro, rd, mi.inv_xform, _ro, _rd);
+
+            float _inv_d[3];
+            safe_invert(_rd, _inv_d);
+            res |= Traverse_BLAS_WithStack_ClosestHit(_ro, _rd, _inv_d, nodes, mi.node_index, mtris, int(prim_index),
+                                                      inter);
+        }
+    }
+
+    // resolve primitive index indirection
+    if (inter.prim_index < 0) {
+        inter.prim_index = -int(tri_indices[-inter.prim_index - 1]) - 1;
+    } else {
+        inter.prim_index = int(tri_indices[inter.prim_index]);
+    }
+
+    return res;
+}
+
+bool Ray::Ref::Traverse_TLAS_WithStack_AnyHit(const float ro[3], const float rd[3], const int ray_type,
+                                              const cwbvh_node_t *nodes, const uint32_t root_index,
+                                              const uint32_t *leaf_prims, const mesh_instance_t *mesh_instances,
+                                              const mtri_accel_t *mtris, const tri_mat_data_t *materials,
+                                              const uint32_t *tri_indices, hit_data_t &inter) {
+    const uint32_t ray_vismask = (1u << ray_type);
+
+    float inv_d[3];
+    safe_invert(rd, inv_d);
+
+    const uint32_t flip_bits = (rd[0] < 0.0f ? 1u : 0u) | (rd[1] < 0.0f ? 2u : 0u) | (rd[2] < 0.0f ? 4u : 0u);
+    // branchless XOR-permutation gates for the visit-order mask swizzle (see TRAVERSE below)
+    const uint32_t f0 = 0u - (flip_bits & 1u), f1 = 0u - ((flip_bits >> 1) & 1u), f2 = 0u - ((flip_bits >> 2) & 1u);
+
+    TraversalStack<MAX_STACK_SIZE, cwbvh_stack_entry_t> st;
+    st.push(root_index, 0u);
+
+    while (!st.empty()) {
+        const cwbvh_stack_entry_t cur = st.pop();
+        uint32_t node_ref = cur.node_index;
+
+        if (cur.pending_mask != 0) {
+            // resume a tested node: bsf picks the nearest pending internal child, popc
+            // addresses it from child_base - no node reload, no box re-test
+            const uint32_t imask = cur.pending_mask & 0xFFu;
+            const uint32_t vmask = cur.pending_mask >> 8;
+            const long k = GetFirstBit(vmask);
+            const uint32_t slot = uint32_t(k) ^ flip_bits;
+            const uint32_t rest = vmask & ~(1u << k);
+            if (rest != 0) {
+                st.push(cur.node_index, (rest << 8) | imask);
+            }
+            node_ref = cur.node_index + popc8(imask & ((1u << slot) - 1u));
+        }
+
+    TRAVERSE:
+        if ((node_ref & LEAF_NODE_BIT) == 0) {
+            const cwbvh_node_t &n = nodes[node_ref];
+            const long mask = bbox_test_oct<false>(ro, inv_d, inter.t, n, 0x01010101u /* accept_mask */);
+            if (mask == 0) {
+                continue;
+            }
+            const uint32_t imask = cwbvh_internal_mask(n);
+            // drain the hit leaf children right away (reference kernel's triangle drain):
+            // meta4 gives each leaf's rank into the parent's contiguous leaf_prims block
+            for (uint32_t lm = uint32_t(mask) & ~imask; lm != 0;) {
+                const long i = GetFirstBit(lm);
+                lm &= ~(1u << i);
+                const uint32_t meta = (n.meta4[i >> 2] >> (8 * (i & 3))) & 0xFFu;
+                const uint32_t prim_ref = leaf_prims[n.prim_base + (meta & 0x3Fu)];
+                const uint32_t prim_index = prim_ref & PRIM_INDEX_BITS;
+                const mesh_instance_t &mi = mesh_instances[prim_index];
+                if ((mi.ray_visibility & ray_vismask) == 0) {
+                    continue;
+                }
+                float _ro[3], _rd[3];
+                TransformRay(ro, rd, mi.inv_xform, _ro, _rd);
+                float _inv_d[3];
+                safe_invert(_rd, _inv_d);
+                const bool solid_hit_found = Traverse_BLAS_WithStack_AnyHit(
+                    _ro, _rd, _inv_d, nodes, mi.node_index, mtris, materials, tri_indices, int(prim_index), inter);
+                if (solid_hit_found) {
+                    return true;
+                }
+            }
+            // internal children: swizzle the hit mask into visit order (index XOR with the
+            // direction sign bits = three conditional bit-pair swaps, branchless), descend
+            // into the nearest one and push the rest as one compressed entry
+            const uint32_t internal_hits = uint32_t(mask) & imask;
+            if (internal_hits == 0) {
+                continue;
+            }
+            uint32_t m = internal_hits;
+            uint32_t d = ((m >> 1) ^ m) & 0x55u & f0;
+            m ^= d | (d << 1);
+            d = ((m >> 2) ^ m) & 0x33u & f1;
+            m ^= d | (d << 2);
+            d = ((m >> 4) ^ m) & 0x0Fu & f2;
+            m ^= d | (d << 4);
+            const long k = GetFirstBit(m);
+            const uint32_t slot = uint32_t(k) ^ flip_bits;
+            const uint32_t rest = m & ~(1u << k);
+            if (rest != 0) {
+                st.push(cwbvh_child_base(n), (rest << 8) | imask);
+            }
+            node_ref = cwbvh_internal_child(n, slot);
+            goto TRAVERSE;
+        } else {
+            const uint32_t prim_index = (node_ref & PRIM_INDEX_BITS);
+
+            const mesh_instance_t &mi = mesh_instances[prim_index];
+            if ((mi.ray_visibility & ray_vismask) == 0) {
+                continue;
+            }
+
+            float _ro[3], _rd[3];
+            TransformRay(ro, rd, mi.inv_xform, _ro, _rd);
+
+            float _inv_d[3];
+            safe_invert(_rd, _inv_d);
+            const bool solid_hit_found = Traverse_BLAS_WithStack_AnyHit(_ro, _rd, _inv_d, nodes, mi.node_index, mtris,
+                                                                        materials, tri_indices, int(prim_index), inter);
+            if (solid_hit_found) {
+                return true;
+            }
+        }
+    }
+
+    // resolve primitive index indirection
+    if (inter.prim_index < 0) {
+        inter.prim_index = -int(tri_indices[-inter.prim_index - 1]) - 1;
+    } else {
+        inter.prim_index = int(tri_indices[inter.prim_index]);
+    }
+
+    return false;
+}
+
+bool Ray::Ref::Traverse_BLAS_WithStack_ClosestHit(const float ro[3], const float rd[3], const float inv_d[3],
+                                                  const cwbvh_node_t *nodes, const uint32_t root_index,
+                                                  const mtri_accel_t *mtris, int obj_index, hit_data_t &inter) {
+    bool res = false;
+
+    const uint32_t flip_bits = (rd[0] < 0.0f ? 1u : 0u) | (rd[1] < 0.0f ? 2u : 0u) | (rd[2] < 0.0f ? 4u : 0u);
+    // branchless XOR-permutation gates for the visit-order mask swizzle (see TRAVERSE below)
+    const uint32_t f0 = 0u - (flip_bits & 1u), f1 = 0u - ((flip_bits >> 1) & 1u), f2 = 0u - ((flip_bits >> 2) & 1u);
+
+    TraversalStack<MAX_STACK_SIZE, cwbvh_stack_entry_t> st;
+    st.push(root_index, 0u);
+
+    while (!st.empty()) {
+        const cwbvh_stack_entry_t cur = st.pop();
+        uint32_t node_ref = cur.node_index;
+
+        if (cur.pending_mask != 0) {
+            // resume a tested node: bsf picks the nearest pending internal child, popc
+            // addresses it from child_base - no node reload, no box re-test
+            const uint32_t imask = cur.pending_mask & 0xFFu;
+            const uint32_t vmask = cur.pending_mask >> 8;
+            const long k = GetFirstBit(vmask);
+            const uint32_t slot = uint32_t(k) ^ flip_bits;
+            const uint32_t rest = vmask & ~(1u << k);
+            if (rest != 0) {
+                st.push(cur.node_index, (rest << 8) | imask);
+            }
+            node_ref = cur.node_index + popc8(imask & ((1u << slot) - 1u));
+        }
+
+    TRAVERSE:
+        if ((node_ref & LEAF_NODE_BIT) == 0) {
+            const cwbvh_node_t &n = nodes[node_ref];
+            const long mask = bbox_test_oct<false>(ro, inv_d, inter.t, n, 0x01010101u /* accept_mask */);
+            if (mask == 0) {
+                continue;
+            }
+            const uint32_t imask = cwbvh_internal_mask(n);
+            // drain the hit leaf children right away (reference kernel's triangle drain):
+            // meta4 gives each leaf's rank into the parent's contiguous leaf_prims block
+            for (uint32_t lm = uint32_t(mask) & ~imask; lm != 0;) {
+                const long i = GetFirstBit(lm);
+                lm &= ~(1u << i);
+                const uint32_t meta = (n.meta4[i >> 2] >> (8 * (i & 3))) & 0xFFu;
+                // contiguous leaf blocks (reference kernel): tri_start is arithmetic, no load
+                const int tri_start = int(n.prim_base + 8u * (meta & 0x3Fu));
+                res |= IntersectTris_ClosestHit(ro, rd, mtris, tri_start, tri_start + 8, obj_index, inter);
+            }
+            // internal children: swizzle the hit mask into visit order (index XOR with the
+            // direction sign bits = three conditional bit-pair swaps, branchless), descend
+            // into the nearest one and push the rest as one compressed entry
+            const uint32_t internal_hits = uint32_t(mask) & imask;
+            if (internal_hits == 0) {
+                continue;
+            }
+            uint32_t m = internal_hits;
+            uint32_t d = ((m >> 1) ^ m) & 0x55u & f0;
+            m ^= d | (d << 1);
+            d = ((m >> 2) ^ m) & 0x33u & f1;
+            m ^= d | (d << 2);
+            d = ((m >> 4) ^ m) & 0x0Fu & f2;
+            m ^= d | (d << 4);
+            const long k = GetFirstBit(m);
+            const uint32_t slot = uint32_t(k) ^ flip_bits;
+            const uint32_t rest = m & ~(1u << k);
+            if (rest != 0) {
+                st.push(cwbvh_child_base(n), (rest << 8) | imask);
+            }
+            node_ref = cwbvh_internal_child(n, slot);
+            goto TRAVERSE;
+        } else {
+            const int tri_start = int(node_ref & PRIM_INDEX_BITS);
+            res |= IntersectTris_ClosestHit(ro, rd, mtris, tri_start, tri_start + 8, obj_index, inter);
+        }
+    }
+
+    return res;
+}
+
+bool Ray::Ref::Traverse_BLAS_WithStack_AnyHit(const float ro[3], const float rd[3], const float inv_d[3],
+                                              const cwbvh_node_t *nodes, const uint32_t root_index,
+                                              const mtri_accel_t *mtris, const tri_mat_data_t *materials,
+                                              const uint32_t *tri_indices, int obj_index, hit_data_t &inter) {
+    const uint32_t flip_bits = (rd[0] < 0.0f ? 1u : 0u) | (rd[1] < 0.0f ? 2u : 0u) | (rd[2] < 0.0f ? 4u : 0u);
+    // branchless XOR-permutation gates for the visit-order mask swizzle (see TRAVERSE below)
+    const uint32_t f0 = 0u - (flip_bits & 1u), f1 = 0u - ((flip_bits >> 1) & 1u), f2 = 0u - ((flip_bits >> 2) & 1u);
+
+    TraversalStack<MAX_STACK_SIZE, cwbvh_stack_entry_t> st;
+    st.push(root_index, 0u);
+
+    while (!st.empty()) {
+        const cwbvh_stack_entry_t cur = st.pop();
+        uint32_t node_ref = cur.node_index;
+
+        if (cur.pending_mask != 0) {
+            // resume a tested node: bsf picks the nearest pending internal child, popc
+            // addresses it from child_base - no node reload, no box re-test
+            const uint32_t imask = cur.pending_mask & 0xFFu;
+            const uint32_t vmask = cur.pending_mask >> 8;
+            const long k = GetFirstBit(vmask);
+            const uint32_t slot = uint32_t(k) ^ flip_bits;
+            const uint32_t rest = vmask & ~(1u << k);
+            if (rest != 0) {
+                st.push(cur.node_index, (rest << 8) | imask);
+            }
+            node_ref = cur.node_index + popc8(imask & ((1u << slot) - 1u));
+        }
+
+    TRAVERSE:
+        if ((node_ref & LEAF_NODE_BIT) == 0) {
+            const cwbvh_node_t &n = nodes[node_ref];
+            const long mask = bbox_test_oct<false>(ro, inv_d, inter.t, n, 0x01010101u /* accept_mask */);
+            if (mask == 0) {
+                continue;
+            }
+            const uint32_t imask = cwbvh_internal_mask(n);
+            // drain the hit leaf children right away (reference kernel's triangle drain):
+            // meta4 gives each leaf's rank into the parent's contiguous leaf_prims block
+            for (uint32_t lm = uint32_t(mask) & ~imask; lm != 0;) {
+                const long i = GetFirstBit(lm);
+                lm &= ~(1u << i);
+                const uint32_t meta = (n.meta4[i >> 2] >> (8 * (i & 3))) & 0xFFu;
+                // contiguous leaf blocks (reference kernel): tri_start is arithmetic, no load
+                const int tri_start = int(n.prim_base + 8u * (meta & 0x3Fu));
+                const bool hit_found = IntersectTris_AnyHit(ro, rd, mtris, materials, tri_indices, tri_start,
+                                                            tri_start + 8, obj_index, inter);
+                if (hit_found) {
+                    const bool is_backfacing = inter.prim_index < 0;
+                    const uint32_t prim_index = is_backfacing ? -inter.prim_index - 1 : inter.prim_index;
+                    if ((!is_backfacing && (materials[tri_indices[prim_index]].front_mi & MATERIAL_SOLID_BIT)) ||
+                        (is_backfacing && (materials[tri_indices[prim_index]].back_mi & MATERIAL_SOLID_BIT))) {
+                        return true;
+                    }
+                }
+            }
+            // internal children: swizzle the hit mask into visit order (index XOR with the
+            // direction sign bits = three conditional bit-pair swaps, branchless), descend
+            // into the nearest one and push the rest as one compressed entry
+            const uint32_t internal_hits = uint32_t(mask) & imask;
+            if (internal_hits == 0) {
+                continue;
+            }
+            uint32_t m = internal_hits;
+            uint32_t d = ((m >> 1) ^ m) & 0x55u & f0;
+            m ^= d | (d << 1);
+            d = ((m >> 2) ^ m) & 0x33u & f1;
+            m ^= d | (d << 2);
+            d = ((m >> 4) ^ m) & 0x0Fu & f2;
+            m ^= d | (d << 4);
+            const long k = GetFirstBit(m);
+            const uint32_t slot = uint32_t(k) ^ flip_bits;
+            const uint32_t rest = m & ~(1u << k);
+            if (rest != 0) {
+                st.push(cwbvh_child_base(n), (rest << 8) | imask);
+            }
+            node_ref = cwbvh_internal_child(n, slot);
+            goto TRAVERSE;
+        } else {
+            const int tri_start = int(node_ref & PRIM_INDEX_BITS);
+            const bool hit_found =
+                IntersectTris_AnyHit(ro, rd, mtris, materials, tri_indices, tri_start, tri_start + 8, obj_index, inter);
+            if (hit_found) {
+                const bool is_backfacing = inter.prim_index < 0;
+                const uint32_t prim_index = is_backfacing ? -inter.prim_index - 1 : inter.prim_index;
+
+                if ((!is_backfacing && (materials[tri_indices[prim_index]].front_mi & MATERIAL_SOLID_BIT)) ||
+                    (is_backfacing && (materials[tri_indices[prim_index]].back_mi & MATERIAL_SOLID_BIT))) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
 void Ray::Ref::TransformRay(const float ro[3], const float rd[3], const float *xform, float out_ro[3],
                             float out_rd[3]) {
     out_ro[0] = xform[0] * ro[0] + xform[4] * ro[1] + xform[8] * ro[2] + xform[12];
@@ -3072,7 +3840,11 @@ void Ray::Ref::IntersectScene(Span<ray_data_t> rays, const int min_transp_depth,
             const float t_val = inter.t;
 
             bool hit_found = false;
-            if (sc.wnodes) {
+            if (sc.cwnodes) {
+                hit_found = Traverse_TLAS_WithStack_ClosestHit(value_ptr(ro), value_ptr(rd), ray_flags, sc.cwnodes,
+                                                               root_index, sc.leaf_prims, sc.mesh_instances, sc.mtris,
+                                                               sc.tri_indices, inter);
+            } else if (sc.wnodes) {
                 hit_found =
                     Traverse_TLAS_WithStack_ClosestHit(value_ptr(ro), value_ptr(rd), ray_flags, sc.wnodes, root_index,
                                                        sc.mesh_instances, sc.mtris, sc.tri_indices, inter);
@@ -3107,7 +3879,7 @@ void Ray::Ref::IntersectScene(Span<ray_data_t> rays, const int min_transp_depth,
             const fvec2 uvs = fvec2(v1.t) * w + fvec2(v2.t) * inter.u + fvec2(v3.t) * inter.v;
 
             const fvec2 mix_term_rand =
-                get_scrambled_2d_rand(rand_dim + RAND_DIM_BSDF_PICK, rand_hash, iteration - 1, rand_seq);
+                get_scrambled_2d_rand(rand_dim + RAND_DIM_MIX_PICK, rand_hash, iteration - 1, rand_seq);
             const fvec2 tex_rand = get_scrambled_2d_rand(rand_dim + RAND_DIM_TEX, rand_hash, iteration - 1, rand_seq);
 
             float trans_r = mix_term_rand.get<0>();
@@ -3127,12 +3899,14 @@ void Ray::Ref::IntersectScene(Span<ray_data_t> rays, const int min_transp_depth,
                     mix_val *= tex_color.get<0>();
                 }
 
+                // mix_val is a texture sample * strength, so exact 0 / 1 is reachable: same eps guards as the
+                // shade-time pick walk, or the two walks diverge on a degenerate pick
                 if (trans_r > mix_val) {
                     mat = &sc.materials[mat->textures[MIX_MAT1]];
-                    trans_r = safe_div_pos(trans_r - mix_val, 1.0f - mix_val);
+                    trans_r = (trans_r - mix_val) / fmaxf(1.0f - mix_val, FLT_EPS);
                 } else {
                     mat = &sc.materials[mat->textures[MIX_MAT2]];
-                    trans_r = safe_div_pos(trans_r, mix_val);
+                    trans_r = trans_r / fmaxf(mix_val, FLT_EPS);
                 }
             }
 
@@ -3189,7 +3963,11 @@ Ray::Ref::fvec4 Ray::Ref::IntersectScene(const shadow_ray_t &r, const int max_tr
         inter.t = dist;
 
         bool solid_hit = false;
-        if (sc.wnodes) {
+        if (sc.cwnodes) {
+            solid_hit = Traverse_TLAS_WithStack_AnyHit(value_ptr(ro), value_ptr(rd), RAY_TYPE_SHADOW, sc.cwnodes,
+                                                       root_index, sc.leaf_prims, sc.mesh_instances, sc.mtris,
+                                                       sc.tri_materials, sc.tri_indices, inter);
+        } else if (sc.wnodes) {
             solid_hit =
                 Traverse_TLAS_WithStack_AnyHit(value_ptr(ro), value_ptr(rd), RAY_TYPE_SHADOW, sc.wnodes, root_index,
                                                sc.mesh_instances, sc.mtris, sc.tri_materials, sc.tri_indices, inter);
@@ -3274,19 +4052,27 @@ Ray::Ref::fvec4 Ray::Ref::IntersectScene(const shadow_ray_t &r, const int max_tr
     return rc;
 }
 
-void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B, const fvec4 &N, const scene_data_t &sc,
-                                 const Cpu::TexStorageBase *const textures[], const float rand_pick_light,
-                                 const fvec2 rand_light_uv, const fvec2 rand_tex_uv, light_sample_t &ls) {
+void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B, const fvec4 &N, const uint32_t n_oct,
+                                 const scene_data_t &sc, const Cpu::TexStorageBase *const textures[],
+                                 const float rand_pick_light, const fvec2 rand_light_uv, const fvec2 rand_tex_uv,
+                                 light_sample_t &ls) {
     float u1 = rand_pick_light;
 
     uint32_t light_index;
     float factor;
     if (USE_HIERARCHICAL_NEE) {
+        // caller-provided quantized origin normal for the light-tree cull (0 = cull disabled)
+        const fvec4 octN = decode_n_oct(n_oct);
         factor = 1.0f;
-        uint32_t i = 0; // start from root
-        while ((i & LEAF_NODE_BIT) == 0) {
+        // Importance-weighted descent (CWBVH layout): the CDF pick lands on a child slot;
+        // meta4 classifies it (0x40 bit = leaf child, resolved through the parent's
+        // contiguous light_leaf_prims block; otherwise the internal child sits at
+        // child_base + popc). Empty/zero-importance slots are never picked by the CDF.
+        uint32_t node_ref = 0; // start from root
+        for (;;) {
+            const light_cwbvh_node_t &n = sc.light_cwnodes[node_ref];
             alignas(16) float importance[8];
-            calc_lnode_importance(sc.light_cwnodes[i], P, importance);
+            calc_lnode_importance(n, P, octN, importance);
 
             const float total_importance =
                 hsum(fvec4{&importance[0], vector_aligned} + fvec4{&importance[4], vector_aligned});
@@ -3315,10 +4101,15 @@ void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B,
             assert(next < 8);
 
             u1 = fract((u1 - factors_cdf[next]) / factors[next]);
-            i = sc.light_cwnodes[i].child[next];
             factor *= factors[next];
+
+            const uint32_t meta = (n.meta4[next >> 2] >> (8 * (next & 3))) & 0xFFu;
+            if (meta & 0x40u) {
+                light_index = sc.light_leaf_prims[n.prim_base + (meta & 0x3Fu)] & PRIM_INDEX_BITS;
+                break;
+            }
+            node_ref = cwbvh_internal_child(n, next);
         }
-        light_index = (i & PRIM_INDEX_BITS);
         factor = 1.0f / factor;
     } else {
         light_index = std::min(uint32_t(u1 * float(sc.li_indices.size())), uint32_t(sc.li_indices.size() - 1));
@@ -3406,15 +4197,23 @@ void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B,
         const fvec4 light_u = make_fvec3(l.rect.u), light_v = make_fvec3(l.rect.v);
         const fvec4 light_forward = normalize(cross(light_u, light_v));
 
-        fvec4 lp;
+        fvec4 cpos = light_pos, cu = light_u, cv = light_v;
+        float carea = l.rect.area;
+        bool in_cone = true;
+        if (l.rect.spread_normalization > 0.0f)
+            in_cone = spread_clamp_rect(P, l.rect.tan_half_spread, cpos, cu, cv, carea);
+
+        fvec4 lp = cpos;
         float pdf = 0.0f;
 
-        if (USE_SPHERICAL_AREA_LIGHT_SAMPLING) {
-            pdf = SampleSphericalRectangle(P, light_pos, light_u, light_v, rand_light_uv, &lp);
-        }
-        if (pdf <= 0.0f) {
-            const float r1 = rand_light_uv.get<0>() - 0.5f, r2 = rand_light_uv.get<1>() - 0.5f;
-            lp = light_pos + light_u * r1 + light_v * r2;
+        if (in_cone) {
+            if (USE_SPHERICAL_AREA_LIGHT_SAMPLING) {
+                pdf = SampleSphericalRectangle(P, cpos, cu, cv, rand_light_uv, &lp);
+            }
+            if (!(pdf > 0.0f)) { // NaN-safe
+                const float r1 = rand_light_uv.get<0>() - 0.5f, r2 = rand_light_uv.get<1>() - 0.5f;
+                lp = cpos + cu * r1 + cv * r2;
+            }
         }
 
         float ls_dist;
@@ -3422,10 +4221,10 @@ void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B,
         ls.ray_flags = l.ray_visibility;
 
         const float cos_theta = dot(-ls.L, light_forward);
-        if (cos_theta > 0.0f) {
+        if (in_cone && cos_theta > 0.0f) {
             ls.lp = offset_ray(lp, light_forward);
-            ls.pdf = (pdf > 0.0f) ? pdf : (ls_dist * ls_dist) / (l.rect.area * cos_theta);
-            ls.area = l.visible ? l.rect.area : 0.0f;
+            ls.pdf = (pdf > 0.0f) ? pdf : (ls_dist * ls_dist) / (carea * cos_theta);
+            ls.area = l.visible ? carea : 0.0f;
             if (l.sky_portal != 0) {
                 fvec4 env_col = make_fvec3(sc.env.env_col);
                 if (sc.env.env_map != 0xffffffff) {
@@ -3443,26 +4242,40 @@ void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B,
         const fvec4 light_pos = make_fvec3(l.disk.pos);
         const fvec4 light_u = make_fvec3(l.disk.u), light_v = make_fvec3(l.disk.v);
 
-        const float r1 = rand_light_uv.get<0>(), r2 = rand_light_uv.get<1>();
+        fvec4 cpos = light_pos, cu = light_u, cv = light_v;
+        float carea = l.disk.area;
+        int mode = 1;
+        if (l.disk.spread_normalization > 0.0f)
+            mode = spread_clamp_disk(P, l.disk.tan_half_spread, cpos, cu, cv, carea);
 
-        fvec2 offset = 2.0f * fvec2{r1, r2} - fvec2{1.0f, 1.0f};
-        if (offset.get<0>() != 0.0f && offset.get<1>() != 0.0f) {
-            float theta, r;
-            if (fabsf(offset.get<0>()) > fabsf(offset.get<1>())) {
-                r = offset.get<0>();
-                theta = 0.25f * PI * (offset.get<1>() / offset.get<0>());
-            } else {
-                r = offset.get<1>();
-                theta = 0.5f * PI - 0.25f * PI * (offset.get<0>() / offset.get<1>());
+        fvec4 lp;
+        if (mode == 3) {
+            lp = cpos + cu * (rand_light_uv.get<0>() - 0.5f) + cv * (rand_light_uv.get<1>() - 0.5f);
+        } else {
+            const float r1 = rand_light_uv.get<0>(), r2 = rand_light_uv.get<1>();
+
+            fvec2 offset = 2.0f * fvec2{r1, r2} - fvec2{1.0f, 1.0f};
+            if (offset.get<0>() != 0.0f || offset.get<1>() != 0.0f) {
+                float theta, r;
+                if (fabsf(offset.get<0>()) > fabsf(offset.get<1>())) {
+                    r = offset.get<0>();
+                    theta = 0.25f * PI * (offset.get<1>() / offset.get<0>());
+                } else {
+                    r = offset.get<1>();
+                    theta = 0.5f * PI - 0.25f * PI * (offset.get<0>() / offset.get<1>());
+                }
+
+                const fvec2 sincos_theta = portable_sincos(theta);
+
+                offset.set<0>(0.5f * r * sincos_theta.get<1>());
+                offset.set<1>(0.5f * r * sincos_theta.get<0>());
             }
 
-            const fvec2 sincos_theta = portable_sincos(theta);
-
-            offset.set<0>(0.5f * r * sincos_theta.get<1>());
-            offset.set<1>(0.5f * r * sincos_theta.get<0>());
+            lp = cpos + cu * offset.get<0>() + cv * offset.get<1>();
         }
+        if (mode == 0)
+            lp = cpos;
 
-        const fvec4 lp = light_pos + light_u * offset.get<0>() + light_v * offset.get<1>();
         const fvec4 light_forward = normalize(cross(light_u, light_v));
 
         ls.lp = offset_ray(lp, light_forward);
@@ -3472,11 +4285,14 @@ void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B,
         ls.ray_flags = l.ray_visibility;
 
         const float cos_theta = dot(-ls.L, light_forward);
-        if (cos_theta > 0.0f) {
-            ls.pdf = (ls_dist * ls_dist) / (ls.area * cos_theta);
+        if (mode != 0 && cos_theta > 0.0f) {
+            ls.pdf = (ls_dist * ls_dist) / (carea * cos_theta);
         }
 
         if (!l.visible) {
+            ls.area = 0.0f;
+        }
+        if (mode == 0) {
             ls.area = 0.0f;
         }
 
@@ -3491,6 +4307,18 @@ void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B,
         }
         if (l.disk.spread_normalization > 0.0f) {
             ls.col *= spread_attenuation(ls.L, light_forward, l.disk.tan_half_spread, l.disk.spread_normalization);
+            if (mode != 0) {
+                // sub-rect / circle domains can stick out of the emitter: those points radiate nothing
+                const float len_u = length(light_u), len_v = length(light_v);
+                const fvec4 un = light_u * (1.0f / len_u), vn = light_v * (1.0f / len_v);
+                const fvec4 inplane = lp - light_pos;
+                const float su = dot(un, inplane), sv = dot(vn, inplane);
+                const float eps_u = (0.5f + 1e-7f) * len_u + 1e-6f, eps_v = (0.5f + 1e-7f) * len_v + 1e-6f;
+                if (sqr(su / eps_u) + sqr(sv / eps_v) > 1.0f) {
+                    ls.pdf = 0.0f;
+                    ls.area = 0.0f;
+                }
+            }
         }
     } else if (l.type == LIGHT_TYPE_LINE) {
         const fvec4 light_pos = make_fvec3(l.line.pos);
@@ -3503,20 +4331,20 @@ void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B,
         fvec4 light_u = normalize(cross(center_to_surface, light_dir));
         fvec4 light_v = cross(light_u, light_dir);
 
-        const float phi = PI * r1;
+        const float phi = -PI * r1;
         const fvec2 sincos_phi = portable_sincos(phi);
         const fvec4 normal = sincos_phi.get<1>() * light_u + sincos_phi.get<0>() * light_v;
 
         const fvec4 lp = light_pos + normal * l.line.radius + (r2 - 0.5f) * light_dir * l.line.height;
 
-        ls.lp = lp;
+        ls.lp = offset_ray(lp, normal);
         float ls_dist;
         ls.L = normalize_len(lp - P, ls_dist);
-        ls.area = l.line.area;
+        ls.area = 0.5f * l.line.area;
         ls.ray_flags = l.ray_visibility;
 
-        const float cos_theta = 1.0f - fabsf(dot(ls.L, light_dir));
-        if (cos_theta != 0.0f) {
+        const float cos_theta = -dot(ls.L, normal);
+        if (cos_theta > 0.0f) {
             ls.pdf = (ls_dist * ls_dist) / (ls.area * cos_theta);
         }
 
@@ -3555,7 +4383,9 @@ void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B,
             const fvec4 pvec = cross(ls.L, e2);
             const fvec4 tvec = P - p1, qvec = cross(tvec, e1);
 
-            const float inv_det = safe_div(1.0f, dot(e1, pvec));
+            // coplanar P => det == 0: inf denom gives exact-0 inv (old safe_div value), kills 0 * inf INVALID
+            const float det = dot(e1, pvec);
+            const float inv_det = 1.0f / (det != 0.0f ? det : INFINITY);
             const float tri_u = dot(tvec, pvec) * inv_det, tri_v = dot(ls.L, qvec) * inv_det;
 
             lp = (1.0f - tri_u - tri_v) * p1 + tri_u * p2 + tri_v * p3;
@@ -3570,7 +4400,7 @@ void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B,
             ls.L = normalize_len(lp - P, ls_dist);
 
             const float cos_theta = -dot(ls.L, light_forward);
-            pdf = safe_div_pos(ls_dist * ls_dist, ls.area * cos_theta);
+            pdf = (ls_dist * ls_dist) / fmaxf(ls.area * cos_theta, FLT_EPS);
         }
 
         float cos_theta = -dot(ls.L, light_forward);
@@ -3602,12 +4432,11 @@ void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B,
             dir_and_pdf = Sample_EnvQTree(sc.env.env_map_rotation, qtree_mips, sc.env.qtree_levels, u1, rx, ry);
         } else {
             // Sample environment as hemishpere
-            const float phi = 2 * PI * ry;
-            const fvec2 sincos_phi = portable_sincos(phi);
-            const float cos_phi = sincos_phi.get<1>(), sin_phi = sincos_phi.get<0>();
-
-            const float dir = sqrtf(1.0f - rx * rx);
-            auto V = fvec4{dir * cos_phi, dir * sin_phi, rx, 0.0f}; // in tangent-space
+            fvec2 dir;
+            const float r = concentric_disk(fvec2{rx, ry}, dir);
+            const float q = r * r;
+            const float radius = sqrtf(fmaxf(1.0f - q * q, 0.0f));
+            auto V = fvec4{dir.get<0>() * radius, dir.get<1>() * radius, q, 0.0f}; // in tangent-space
 
             dir_and_pdf = world_from_tangent(T, B, N, V);
             dir_and_pdf.set<3>(0.5f / PI);
@@ -3636,7 +4465,8 @@ void Ray::Ref::SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B,
 }
 
 void Ray::Ref::IntersectAreaLights(Span<const ray_data_t> rays, Span<const light_t> lights,
-                                   Span<const light_cwbvh_node_t> nodes, Span<hit_data_t> inout_inters) {
+                                   Span<const light_cwbvh_node_t> nodes, Span<const uint32_t> leaf_lights,
+                                   Span<hit_data_t> inout_inters) {
     for (int _i = 0; _i < rays.size(); ++_i) {
         const ray_data_t &ray = rays[_i];
         hit_data_t &inout_inter = inout_inters[_i];
@@ -3649,8 +4479,11 @@ void Ray::Ref::IntersectAreaLights(Span<const ray_data_t> rays, Span<const light
 
         ////
 
-        TraversalStack<MAX_LTREE_STACK_SIZE, light_stack_entry_t> st;
-        st.push(0u /* root_index */, 0.0f /* distance */, 1.0f /* factor */);
+        const uint32_t flip_bits = (rd[0] < 0.0f ? 1u : 0u) | (rd[1] < 0.0f ? 2u : 0u) | (rd[2] < 0.0f ? 4u : 0u);
+        const uint32_t f0 = 0u - (flip_bits & 1u), f1 = 0u - ((flip_bits >> 1) & 1u), f2 = 0u - ((flip_bits >> 2) & 1u);
+
+        TraversalStack<MAX_STACK_SIZE, light_cwbvh_stack_entry_t> st;
+        st.push(0u /* root_index */, 0u /* masks_L */);
 
         // NOTE: triangle lights are processed separately
         static uint32_t LightTypesMask = (1u << LIGHT_TYPE_SPHERE) | (1u << LIGHT_TYPE_DIR) | (1u << LIGHT_TYPE_LINE) |
@@ -3658,233 +4491,233 @@ void Ray::Ref::IntersectAreaLights(Span<const ray_data_t> rays, Span<const light
         static uint32_t LightTypesMask4x =
             LightTypesMask | (LightTypesMask << 8) | (LightTypesMask << 16) | (LightTypesMask << 24);
         while (!st.empty()) {
-            light_stack_entry_t cur = st.pop();
+            const light_cwbvh_stack_entry_t cur = st.pop();
+            uint32_t node_ref = cur.child_base;
+            uint32_t L = cur.masks_L >> 16;
+
+            if ((cur.masks_L & 0xFFFFu) != 0) {
+                // resume a tested node: bsf picks the nearest pending internal child, popc
+                // addresses it from child_base - no node reload, no box re-test
+                const uint32_t imask = cur.masks_L & 0xFFu;
+                const uint32_t vmask = (cur.masks_L >> 8) & 0xFFu;
+                const long k = GetFirstBit(vmask);
+                const uint32_t slot = uint32_t(k) ^ flip_bits;
+                const uint32_t rest = vmask & ~(1u << k);
+                if (rest != 0) {
+                    st.push(light_cwbvh_stack_entry_t{
+                        cur.child_base,
+                        (rest << 8) | imask | (L << 16),
+                        {cur.q[0], cur.q[1], cur.q[2], cur.q[3], cur.q[4], cur.q[5], cur.q[6], cur.q[7]}});
+                }
+                L += cur.q[slot];
+                node_ref = cur.child_base + popc8(imask & ((1u << slot) - 1u));
+            }
 
         TRAVERSE:
-            assert(cur.factor > 0.0f);
-            if (cur.dist > inout_inter.t) {
-                continue;
-            }
-            if ((cur.index & LEAF_NODE_BIT) == 0) {
-                alignas(16) float dist[8];
-                long mask =
-                    bbox_test_oct(value_ptr(ro), inv_d, inout_inter.t, nodes[cur.index], LightTypesMask4x, dist);
-                if (mask) {
-                    fvec4 importance[2];
-                    calc_lnode_importance(nodes[cur.index], ro, value_ptr(importance[0]));
+            if ((node_ref & LEAF_NODE_BIT) == 0) {
+                const light_cwbvh_node_t &n = nodes[node_ref];
+                long mask = bbox_test_oct<true>(value_ptr(ro), inv_d, inout_inter.t, n, LightTypesMask4x);
+                if (!mask) {
+                    continue;
+                }
 
-                    mask &= ~(simd_cast(importance[0] == 0.0f).movemask() << 0);
-                    mask &= ~(simd_cast(importance[1] == 0.0f).movemask() << 4);
-                    if (!mask) {
+                fvec4 importance[2];
+                calc_lnode_importance(n, ro, fvec4(0.0f), value_ptr(importance[0]));
+
+                mask &= ~(simd_cast(importance[0] == 0.0f).movemask() << 0);
+                mask &= ~(simd_cast(importance[1] == 0.0f).movemask() << 4);
+                if (!mask) {
+                    continue;
+                }
+
+                const float total_importance = hsum(importance[0] + importance[1]);
+
+                // vectorized divide (per-lane IEEE-identical to the scalar divides)
+                alignas(16) float imp[8];
+                (importance[0] / fvec4{total_importance}).store_to(&imp[0], vector_aligned);
+                (importance[1] / fvec4{total_importance}).store_to(&imp[4], vector_aligned);
+                uint8_t q[8] = {};
+                for (uint32_t hm = uint32_t(mask); hm != 0;) {
+                    const long i = GetFirstBit(hm);
+                    hm &= ~(1u << i);
+                    q[i] = light_factor_q(imp[i]);
+                }
+
+                const uint32_t imask = cwbvh_internal_mask(n);
+                // drain the hit leaf lights right away (reference kernel's triangle drain):
+                // meta4 gives each leaf's rank into the parent's contiguous light block
+                for (uint32_t lm = uint32_t(mask) & ~imask; lm != 0;) {
+                    const long i = GetFirstBit(lm);
+                    lm &= ~(1u << i);
+                    const uint32_t meta = (n.meta4[i >> 2] >> (8 * (i & 3))) & 0xFFu;
+                    const int light_index = int(leaf_lights[n.prim_base + (meta & 0x3Fu)] & PRIM_INDEX_BITS);
+
+                    const light_t &l = lights[light_index];
+                    if (!l.visible || (l.ray_visibility & ray_flags) == 0) {
                         continue;
                     }
-
-                    const float total_importance = hsum(importance[0] + importance[1]);
-                    importance[0] /= total_importance;
-                    importance[1] /= total_importance;
-
-                    alignas(16) float factors[8];
-                    importance[0].store_to(&factors[0], vector_aligned);
-                    importance[1].store_to(&factors[4], vector_aligned);
-
-                    long i = GetFirstBit(mask);
-                    mask = ClearBit(mask, i);
-                    if (mask == 0) { // only one box was hit
-                        cur.index = nodes[cur.index].child[i];
-                        cur.factor *= factors[i];
-                        goto TRAVERSE;
+                    if (l.sky_portal && inout_inter.v >= 0.0f) {
+                        // Portal lights affect only missed rays
+                        continue;
                     }
+                    const float factor = light_factor_decode(L + q[i]);
 
-                    const long i2 = GetFirstBit(mask);
-                    mask = ClearBit(mask, i2);
-                    if (mask == 0) { // two boxes were hit
-                        if (dist[i] < dist[i2]) {
-                            st.push(nodes[cur.index].child[i2], dist[i2], cur.factor * factors[i2]);
-                            cur.index = nodes[cur.index].child[i];
-                            cur.factor *= factors[i];
-                        } else {
-                            st.push(nodes[cur.index].child[i], dist[i], cur.factor * factors[i]);
-                            cur.index = nodes[cur.index].child[i2];
-                            cur.factor *= factors[i2];
-                        }
-                        goto TRAVERSE;
-                    }
-
-                    st.push(nodes[cur.index].child[i], dist[i], cur.factor * factors[i]);
-                    st.push(nodes[cur.index].child[i2], dist[i2], cur.factor * factors[i2]);
-
-                    i = GetFirstBit(mask);
-                    mask = ClearBit(mask, i);
-                    st.push(nodes[cur.index].child[i], dist[i], cur.factor * factors[i]);
-                    if (mask == 0) { // three boxes were hit
-                        st.sort_top3();
-                        cur = st.pop();
-                        goto TRAVERSE;
-                    }
-
-                    i = GetFirstBit(mask);
-                    mask = ClearBit(mask, i);
-                    st.push(nodes[cur.index].child[i], dist[i], cur.factor * factors[i]);
-                    if (mask == 0) { // four boxes were hit
-                        st.sort_top4();
-                        cur = st.pop();
-                        goto TRAVERSE;
-                    }
-
-                    uint32_t size_before = st.stack_size;
-
-                    // from five to eight boxes were hit
-                    do {
-                        i = GetFirstBit(mask);
-                        mask = ClearBit(mask, i);
-                        st.push(nodes[cur.index].child[i], dist[i], cur.factor * factors[i]);
-                    } while (mask != 0);
-
-                    const int count = int(st.stack_size - size_before + 4);
-                    st.sort_topN(count);
-                    cur = st.pop();
-                    goto TRAVERSE;
-                }
-            } else {
-                const int light_index = int(cur.index & PRIM_INDEX_BITS);
-                const light_t &l = lights[light_index];
-                if (!l.visible || (l.ray_visibility & ray_flags) == 0) {
-                    continue;
-                }
-                if (l.sky_portal && inout_inter.v >= 0.0f) {
-                    // Portal lights affect only missed rays
-                    continue;
-                }
-
-                const bool no_shadow = (l.cast_shadow == 0);
-                if (l.type == LIGHT_TYPE_SPHERE) {
-                    const fvec4 light_pos = make_fvec3(l.sph.pos);
-                    const fvec4 op = light_pos - ro;
-                    const float b = dot(op, rd);
-                    float det = b * b - dot(op, op) + l.sph.radius * l.sph.radius;
-                    if (det >= 0.0f) {
-                        det = sqrtf(det);
-                        const float t1 = b - det, t2 = b + det;
-                        if (t1 > HIT_EPS && (t1 < inout_inter.t || no_shadow)) {
-                            bool accept = true;
-                            if (l.sph.spot > 0.0f) {
-                                const float _dot = -dot(rd, fvec4{l.sph.dir});
-                                if (_dot > 0.0f) {
-                                    const float _angle = acosf(saturate(_dot));
-                                    accept &= (_angle <= l.sph.spot);
-                                } else {
-                                    accept = false;
+                    const bool no_shadow = (l.cast_shadow == 0);
+                    if (l.type == LIGHT_TYPE_SPHERE) {
+                        const fvec4 light_pos = make_fvec3(l.sph.pos);
+                        const fvec4 op = light_pos - ro;
+                        const float b = dot(op, rd);
+                        float det = b * b - dot(op, op) + l.sph.radius * l.sph.radius;
+                        if (det >= 0.0f) {
+                            det = sqrtf(det);
+                            const float t1 = b - det, t2 = b + det;
+                            if (t1 > HIT_EPS && (t1 < inout_inter.t || no_shadow)) {
+                                bool accept = true;
+                                if (l.sph.spot > 0.0f) {
+                                    const float _dot = -dot(rd, fvec4{l.sph.dir});
+                                    if (_dot > 0.0f) {
+                                        const float _angle = acosf(saturate(_dot));
+                                        accept &= (_angle <= l.sph.spot);
+                                    } else {
+                                        accept = false;
+                                    }
                                 }
-                            }
-                            if (accept) {
-                                inout_inter.v = 0.0f;
-                                inout_inter.obj_index = -int(light_index) - 1;
-                                inout_inter.t = t1;
-                                inout_inter.u = cur.factor;
-                            }
-                        } else if (t2 > HIT_EPS && (t2 < inout_inter.t || no_shadow)) {
-                            inout_inter.v = 0.0f;
-                            inout_inter.obj_index = -int(light_index) - 1;
-                            inout_inter.t = t2;
-                            inout_inter.u = cur.factor;
-                        }
-                    }
-                } else if (l.type == LIGHT_TYPE_DIR) {
-                    const fvec4 light_dir = make_fvec3(l.dir.dir);
-                    const float cos_theta = dot(rd, light_dir);
-                    if ((inout_inter.v < 0.0f || no_shadow) && cos_theta > l.dir.cos_angle) {
-                        inout_inter.v = 0.0f;
-                        inout_inter.obj_index = -int(light_index) - 1;
-                        inout_inter.t = 1.0f / cos_theta;
-                        inout_inter.u = cur.factor;
-                    }
-                } else if (l.type == LIGHT_TYPE_RECT) {
-                    const fvec4 light_pos = make_fvec3(l.rect.pos);
-                    fvec4 light_u = make_fvec3(l.rect.u), light_v = make_fvec3(l.rect.v);
-
-                    const fvec4 light_forward = normalize(cross(light_u, light_v));
-
-                    const float plane_dist = dot(light_forward, light_pos);
-                    const float cos_theta = dot(rd, light_forward);
-                    const float t = (plane_dist - dot(light_forward, ro)) / fminf(cos_theta, -FLT_EPS);
-
-                    if (cos_theta < 0.0f && t > HIT_EPS && (t < inout_inter.t || no_shadow)) {
-                        light_u /= dot(light_u, light_u);
-                        light_v /= dot(light_v, light_v);
-
-                        const auto p = ro + rd * t;
-                        const fvec4 vi = p - light_pos;
-                        const float a1 = dot(light_u, vi);
-                        if (a1 >= -0.5f && a1 <= 0.5f) {
-                            const float a2 = dot(light_v, vi);
-                            if (a2 >= -0.5f && a2 <= 0.5f) {
-                                if (tan_angle(-rd, light_forward) < l.rect.tan_half_spread) {
+                                if (accept) {
                                     inout_inter.v = 0.0f;
-                                    inout_inter.obj_index = -int(light_index) - 1;
-                                    inout_inter.t = t;
-                                    inout_inter.u = cur.factor;
+                                    inout_inter.obj_index = -light_index - 1;
+                                    inout_inter.t = t1;
+                                    inout_inter.u = factor;
+                                }
+                            } else if (t2 > HIT_EPS && (t2 < inout_inter.t || no_shadow)) {
+                                inout_inter.v = 0.0f;
+                                inout_inter.obj_index = -light_index - 1;
+                                inout_inter.t = t2;
+                                inout_inter.u = factor;
+                            }
+                        }
+                    } else if (l.type == LIGHT_TYPE_DIR) {
+                        const fvec4 light_dir = make_fvec3(l.dir.dir);
+                        const float cos_theta = dot(rd, light_dir);
+                        if ((inout_inter.v < 0.0f || no_shadow) && cos_theta > l.dir.cos_angle) {
+                            inout_inter.v = 0.0f;
+                            inout_inter.obj_index = -light_index - 1;
+                            inout_inter.t = 1.0f / cos_theta;
+                            inout_inter.u = factor;
+                        }
+                    } else if (l.type == LIGHT_TYPE_RECT) {
+                        const fvec4 light_pos = make_fvec3(l.rect.pos);
+                        fvec4 light_u = make_fvec3(l.rect.u), light_v = make_fvec3(l.rect.v);
+
+                        const fvec4 light_forward = normalize(cross(light_u, light_v));
+
+                        const float plane_dist = dot(light_forward, light_pos);
+                        const float cos_theta = dot(rd, light_forward);
+                        const float t = (plane_dist - dot(light_forward, ro)) / fminf(cos_theta, -FLT_EPS);
+
+                        if (cos_theta < 0.0f && t > HIT_EPS && (t < inout_inter.t || no_shadow)) {
+                            light_u /= dot(light_u, light_u);
+                            light_v /= dot(light_v, light_v);
+
+                            const auto p = ro + rd * t;
+                            const fvec4 vi = p - light_pos;
+                            const float a1 = dot(light_u, vi);
+                            if (a1 >= -0.5f && a1 <= 0.5f) {
+                                const float a2 = dot(light_v, vi);
+                                if (a2 >= -0.5f && a2 <= 0.5f) {
+                                    if (tan_angle(-rd, light_forward) < l.rect.tan_half_spread) {
+                                        inout_inter.v = 0.0f;
+                                        inout_inter.obj_index = -light_index - 1;
+                                        inout_inter.t = t;
+                                        inout_inter.u = factor;
+                                    }
                                 }
                             }
                         }
-                    }
-                } else if (l.type == LIGHT_TYPE_DISK) {
-                    const fvec4 light_pos = make_fvec3(l.disk.pos);
-                    fvec4 light_u = make_fvec3(l.disk.u), light_v = make_fvec3(l.disk.v);
+                    } else if (l.type == LIGHT_TYPE_DISK) {
+                        const fvec4 light_pos = make_fvec3(l.disk.pos);
+                        fvec4 light_u = make_fvec3(l.disk.u), light_v = make_fvec3(l.disk.v);
 
-                    const fvec4 light_forward = normalize(cross(light_u, light_v));
+                        const fvec4 light_forward = normalize(cross(light_u, light_v));
 
-                    const float plane_dist = dot(light_forward, light_pos);
-                    const float cos_theta = dot(rd, light_forward);
-                    const float t = safe_div_neg(plane_dist - dot(light_forward, ro), cos_theta);
+                        const float plane_dist = dot(light_forward, light_pos);
+                        const float cos_theta = dot(rd, light_forward);
+                        const float t = (plane_dist - dot(light_forward, ro)) / cos_theta;
 
-                    if (cos_theta < 0.0f && t > HIT_EPS && (t < inout_inter.t || no_shadow)) {
-                        light_u /= dot(light_u, light_u);
-                        light_v /= dot(light_v, light_v);
+                        if (cos_theta < 0.0f && t > HIT_EPS && (t < inout_inter.t || no_shadow)) {
+                            light_u /= dot(light_u, light_u);
+                            light_v /= dot(light_v, light_v);
 
-                        const auto p = ro + rd * t;
-                        const fvec4 vi = p - light_pos;
-                        const float a1 = dot(light_u, vi);
-                        const float a2 = dot(light_v, vi);
+                            const auto p = ro + rd * t;
+                            const fvec4 vi = p - light_pos;
+                            const float a1 = dot(light_u, vi);
+                            const float a2 = dot(light_v, vi);
 
-                        if (sqrtf(a1 * a1 + a2 * a2) <= 0.5f &&
-                            tan_angle(-rd, light_forward) < l.disk.tan_half_spread) {
-                            inout_inter.v = 0.0f;
-                            inout_inter.obj_index = -int(light_index) - 1;
-                            inout_inter.t = t;
-                            inout_inter.u = cur.factor;
+                            if (sqrtf(a1 * a1 + a2 * a2) <= 0.5f &&
+                                tan_angle(-rd, light_forward) < l.disk.tan_half_spread) {
+                                inout_inter.v = 0.0f;
+                                inout_inter.obj_index = -light_index - 1;
+                                inout_inter.t = t;
+                                inout_inter.u = factor;
+                            }
                         }
-                    }
-                } else if (l.type == LIGHT_TYPE_LINE) {
-                    const fvec4 light_pos = make_fvec3(l.line.pos);
-                    const fvec4 light_u = make_fvec3(l.line.u), light_dir = make_fvec3(l.line.v);
-                    const fvec4 light_v = cross(light_u, light_dir);
+                    } else if (l.type == LIGHT_TYPE_LINE) {
+                        const fvec4 light_pos = make_fvec3(l.line.pos);
+                        const fvec4 light_u = make_fvec3(l.line.u), light_dir = make_fvec3(l.line.v);
+                        const fvec4 light_v = cross(light_u, light_dir);
 
-                    fvec4 _ro = ro - light_pos;
-                    _ro = fvec4{dot(_ro, light_dir), dot(_ro, light_u), dot(_ro, light_v), 0.0f};
+                        fvec4 _ro = ro - light_pos;
+                        _ro = fvec4{dot(_ro, light_dir), dot(_ro, light_u), dot(_ro, light_v), 0.0f};
 
-                    fvec4 _rd = rd;
-                    _rd = fvec4{dot(_rd, light_dir), dot(_rd, light_u), dot(_rd, light_v), 0.0f};
+                        fvec4 _rd = rd;
+                        _rd = fvec4{dot(_rd, light_dir), dot(_rd, light_u), dot(_rd, light_v), 0.0f};
 
-                    const float A = _rd.get<2>() * _rd.get<2>() + _rd.get<1>() * _rd.get<1>();
-                    const float B = 2.0f * (_rd.get<2>() * _ro.get<2>() + _rd.get<1>() * _ro.get<1>());
-                    const float C = sqr(_ro.get<2>()) + sqr(_ro.get<1>()) - sqr(l.line.radius);
+                        const float A = _rd.get<2>() * _rd.get<2>() + _rd.get<1>() * _rd.get<1>();
+                        const float B = 2.0f * (_rd.get<2>() * _ro.get<2>() + _rd.get<1>() * _ro.get<1>());
+                        const float C = sqr(_ro.get<2>()) + sqr(_ro.get<1>()) - sqr(l.line.radius);
 
-                    float t0, t1;
-                    if (quadratic(A, B, C, t0, t1) && t0 > HIT_EPS && t1 > HIT_EPS) {
-                        const float t = fminf(t0, t1);
-                        const fvec4 p = _ro + t * _rd;
-                        if (fabsf(p.get<0>()) < 0.5f * l.line.height && (t < inout_inter.t || no_shadow)) {
-                            inout_inter.v = 0.0f;
-                            inout_inter.obj_index = -int(light_index) - 1;
-                            inout_inter.t = t;
-                            inout_inter.u = cur.factor;
+                        float t0, t1;
+                        if (quadratic(A, B, C, t0, t1) && t0 > HIT_EPS && t1 > HIT_EPS) {
+                            const float t = fminf(t0, t1);
+                            const fvec4 p = _ro + t * _rd;
+                            if (fabsf(p.get<0>()) < 0.5f * l.line.height && (t < inout_inter.t || no_shadow)) {
+                                inout_inter.v = 0.0f;
+                                inout_inter.obj_index = -light_index - 1;
+                                inout_inter.t = t;
+                                inout_inter.u = factor;
+                            }
                         }
+                    } else if (l.type == LIGHT_TYPE_ENV && inout_inter.v < 0.0f) {
+                        // NOTE: mask remains empty
+                        inout_inter.obj_index = -light_index - 1;
+                        inout_inter.u = factor;
                     }
-                } else if (l.type == LIGHT_TYPE_ENV && inout_inter.v < 0.0f) {
-                    // NOTE: mask remains empty
-                    inout_inter.obj_index = -int(light_index) - 1;
-                    inout_inter.u = cur.factor;
                 }
+
+                // internal children: swizzle the hit mask into visit order (index XOR with the
+                // direction sign bits = three conditional bit-pair swaps, branchless), descend
+                // into the nearest one and push the rest as one compressed entry
+                const uint32_t internal_hits = uint32_t(mask) & imask;
+                if (internal_hits == 0) {
+                    continue;
+                }
+                uint32_t m = internal_hits;
+                uint32_t d = ((m >> 1) ^ m) & 0x55u & f0;
+                m ^= d | (d << 1);
+                d = ((m >> 2) ^ m) & 0x33u & f1;
+                m ^= d | (d << 2);
+                d = ((m >> 4) ^ m) & 0x0Fu & f2;
+                m ^= d | (d << 4);
+                const long k = GetFirstBit(m);
+                const uint32_t slot = uint32_t(k) ^ flip_bits;
+                const uint32_t rest = m & ~(1u << k);
+                if (rest != 0) {
+                    st.push(light_cwbvh_stack_entry_t{cwbvh_child_base(n),
+                                                      (rest << 8) | imask | (L << 16),
+                                                      {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]}});
+                }
+                L += q[slot];
+                node_ref = cwbvh_internal_child(n, slot);
+                goto TRAVERSE;
             }
         }
     }
@@ -3904,7 +4737,7 @@ void Ray::Ref::IntersectAreaLights(Span<const ray_data_t> rays, Span<const light
 
         ////
 
-        TraversalStack<MAX_LTREE_STACK_SIZE, light_stack_entry_t> st;
+        TraversalStack<MAX_STACK_SIZE, light_stack_entry_t> st;
         st.push(0u /* root_index */, 0.0f /* distance */, 1.0f /* factor */);
 
         while (!st.empty()) {
@@ -4082,7 +4915,7 @@ void Ray::Ref::IntersectAreaLights(Span<const ray_data_t> rays, Span<const light
 
                     const float plane_dist = dot(light_forward, light_pos);
                     const float cos_theta = dot(rd, light_forward);
-                    const float t = safe_div_neg(plane_dist - dot(light_forward, ro), cos_theta);
+                    const float t = (plane_dist - dot(light_forward, ro)) / cos_theta;
 
                     if (cos_theta < 0.0f && t > HIT_EPS && (t < inout_inter.t || no_shadow)) {
                         light_u /= dot(light_u, light_u);
@@ -4150,8 +4983,8 @@ void Ray::Ref::IntersectAreaLights(Span<const ray_data_t> rays, Span<const light
 
         ////
 
-        uint32_t stack[MAX_LTREE_STACK_SIZE];
-        float stack_factors[MAX_LTREE_STACK_SIZE];
+        uint32_t stack[MAX_STACK_SIZE];
+        float stack_factors[MAX_STACK_SIZE];
         uint32_t stack_size = 0;
 
         stack_factors[stack_size] = 1.0f;
@@ -4280,7 +5113,7 @@ void Ray::Ref::IntersectAreaLights(Span<const ray_data_t> rays, Span<const light
 
                     const float plane_dist = dot(light_forward, light_pos);
                     const float cos_theta = dot(rd, light_forward);
-                    const float t = safe_div_neg(plane_dist - dot(light_forward, ro), cos_theta);
+                    const float t = (plane_dist - dot(light_forward, ro)) / cos_theta;
 
                     if (cos_theta < 0.0f && t > HIT_EPS && (t < inout_inter.t || no_shadow)) {
                         light_u /= dot(light_u, light_u);
@@ -4344,7 +5177,7 @@ float Ray::Ref::IntersectAreaLights(const shadow_ray_t &ray, Span<const light_t>
 
     ////
 
-    TraversalStack<MAX_LTREE_STACK_SIZE> st;
+    TraversalStack<MAX_STACK_SIZE> st;
     st.push(0u /* root_index */, 0.0f);
 
     while (!st.empty()) {
@@ -4454,7 +5287,7 @@ float Ray::Ref::IntersectAreaLights(const shadow_ray_t &ray, Span<const light_t>
 
                 const float plane_dist = dot(light_forward, light_pos);
                 const float cos_theta = dot(rd, light_forward);
-                const float t = safe_div_neg(plane_dist - dot(light_forward, ro), cos_theta);
+                const float t = (plane_dist - dot(light_forward, ro)) / cos_theta;
 
                 if (cos_theta < 0.0f && t > HIT_EPS && t < rdist) {
                     light_u /= dot(light_u, light_u);
@@ -4476,7 +5309,7 @@ float Ray::Ref::IntersectAreaLights(const shadow_ray_t &ray, Span<const light_t>
 }
 
 float Ray::Ref::IntersectAreaLights(const shadow_ray_t &ray, Span<const light_t> lights,
-                                    Span<const light_cwbvh_node_t> nodes) {
+                                    Span<const light_cwbvh_node_t> nodes, Span<const uint32_t> leaf_lights) {
     const float rdist = fabsf(ray.dist);
     const fvec4 ro = make_fvec3(ray.o), rd = make_fvec3(ray.d);
 
@@ -4485,135 +5318,128 @@ float Ray::Ref::IntersectAreaLights(const shadow_ray_t &ray, Span<const light_t>
 
     ////
 
-    TraversalStack<MAX_LTREE_STACK_SIZE> st;
-    st.push(0u /* root_index */, 0.0f);
+    // Direction-ordered compressed-stack traversal (CWBVH paper), same entry format as the
+    // scene tree traversals: one entry per node, no distances (pruning rides on the box
+    // tests against rdist); leaf lights are drained as soon as their parent is visited,
+    // resolved via meta4 -> leaf_lights[prim_base + rank].
+    const uint32_t flip_bits = (rd[0] < 0.0f ? 1u : 0u) | (rd[1] < 0.0f ? 2u : 0u) | (rd[2] < 0.0f ? 4u : 0u);
+    const uint32_t f0 = 0u - (flip_bits & 1u), f1 = 0u - ((flip_bits >> 1) & 1u), f2 = 0u - ((flip_bits >> 2) & 1u);
+
+    TraversalStack<MAX_STACK_SIZE, cwbvh_stack_entry_t> st;
+    st.push(0u /* root_index */, 0u);
 
     static uint32_t LightTypesMask = (1u << LIGHT_TYPE_RECT) | (1u << LIGHT_TYPE_DISK);
     static uint32_t LightTypesMask4x =
         LightTypesMask | (LightTypesMask << 8) | (LightTypesMask << 16) | (LightTypesMask << 24);
     while (!st.empty()) {
-        stack_entry_t cur = st.pop();
+        const cwbvh_stack_entry_t cur = st.pop();
+        uint32_t node_ref = cur.node_index;
 
-        if (cur.dist > rdist) {
-            continue;
+        if (cur.pending_mask != 0) {
+            // resume a tested node: bsf picks the nearest pending internal child, popc
+            // addresses it from child_base - no node reload, no box re-test
+            const uint32_t imask = cur.pending_mask & 0xFFu;
+            const uint32_t vmask = cur.pending_mask >> 8;
+            const long k = GetFirstBit(vmask);
+            const uint32_t slot = uint32_t(k) ^ flip_bits;
+            const uint32_t rest = vmask & ~(1u << k);
+            if (rest != 0) {
+                st.push(cur.node_index, (rest << 8) | imask);
+            }
+            node_ref = cur.node_index + popc8(imask & ((1u << slot) - 1u));
         }
 
     TRAVERSE:
-        if ((cur.index & LEAF_NODE_BIT) == 0) {
-            alignas(16) float dist[8];
-            long mask = bbox_test_oct(value_ptr(ro), inv_d, rdist, nodes[cur.index], LightTypesMask4x, dist);
-            if (mask) {
-                long i = GetFirstBit(mask);
-                mask = ClearBit(mask, i);
-                if (mask == 0) { // only one box was hit
-                    cur.index = nodes[cur.index].child[i];
-                    goto TRAVERSE;
+        if ((node_ref & LEAF_NODE_BIT) == 0) {
+            const light_cwbvh_node_t &n = nodes[node_ref];
+            const long mask = bbox_test_oct<true>(value_ptr(ro), inv_d, rdist, n, LightTypesMask4x);
+            if (mask == 0) {
+                continue;
+            }
+            const uint32_t imask = cwbvh_internal_mask(n);
+            // drain the hit leaf lights right away (reference kernel's triangle drain)
+            for (uint32_t lm = uint32_t(mask) & ~imask; lm != 0;) {
+                const long i = GetFirstBit(lm);
+                lm &= ~(1u << i);
+                const uint32_t meta = (n.meta4[i >> 2] >> (8 * (i & 3))) & 0xFFu;
+                const int light_index = int(leaf_lights[n.prim_base + (meta & 0x3Fu)] & PRIM_INDEX_BITS);
+                const light_t &l = lights[light_index];
+                if ((l.ray_visibility & RAY_TYPE_SHADOW_BIT) == 0) {
+                    continue;
                 }
+                if (l.sky_portal && ray.dist >= 0.0f) {
+                    continue;
+                }
+                if (l.type == LIGHT_TYPE_RECT) {
+                    const fvec4 light_pos = make_fvec3(l.rect.pos);
+                    fvec4 light_u = make_fvec3(l.rect.u), light_v = make_fvec3(l.rect.v);
+                    const fvec4 light_forward = normalize(cross(light_u, light_v));
 
-                const long i2 = GetFirstBit(mask);
-                mask = ClearBit(mask, i2);
-                if (mask == 0) { // two boxes were hit
-                    if (dist[i] < dist[i2]) {
-                        st.push(nodes[cur.index].child[i2], dist[i2]);
-                        cur.index = nodes[cur.index].child[i];
-                    } else {
-                        st.push(nodes[cur.index].child[i], dist[i]);
-                        cur.index = nodes[cur.index].child[i2];
+                    const float plane_dist = dot(light_forward, light_pos);
+                    const float cos_theta = dot(rd, light_forward);
+                    const float t = (plane_dist - dot(light_forward, ro)) / fminf(cos_theta, -FLT_EPS);
+
+                    if (cos_theta < 0.0f && t > HIT_EPS && t < rdist) {
+                        light_u /= dot(light_u, light_u);
+                        light_v /= dot(light_v, light_v);
+
+                        const auto p = ro + rd * t;
+                        const fvec4 vi = p - light_pos;
+                        const float a1 = dot(light_u, vi);
+                        if (a1 >= -0.5f && a1 <= 0.5f) {
+                            const float a2 = dot(light_v, vi);
+                            if (a2 >= -0.5f && a2 <= 0.5f) {
+                                return 0.0f;
+                            }
+                        }
                     }
-                    goto TRAVERSE;
-                }
+                } else if (l.type == LIGHT_TYPE_DISK) {
+                    const fvec4 light_pos = make_fvec3(l.disk.pos);
+                    fvec4 light_u = make_fvec3(l.disk.u), light_v = make_fvec3(l.disk.v);
 
-                st.push(nodes[cur.index].child[i], dist[i]);
-                st.push(nodes[cur.index].child[i2], dist[i2]);
+                    const fvec4 light_forward = normalize(cross(light_u, light_v));
 
-                i = GetFirstBit(mask);
-                mask = ClearBit(mask, i);
-                st.push(nodes[cur.index].child[i], dist[i]);
-                if (mask == 0) { // three boxes were hit
-                    st.sort_top3();
-                    cur.index = st.pop_index();
-                    goto TRAVERSE;
-                }
+                    const float plane_dist = dot(light_forward, light_pos);
+                    const float cos_theta = dot(rd, light_forward);
+                    const float t = (plane_dist - dot(light_forward, ro)) / cos_theta;
 
-                i = GetFirstBit(mask);
-                mask = ClearBit(mask, i);
-                st.push(nodes[cur.index].child[i], dist[i]);
-                if (mask == 0) { // four boxes were hit
-                    st.sort_top4();
-                    cur.index = st.pop_index();
-                    goto TRAVERSE;
-                }
+                    if (cos_theta < 0.0f && t > HIT_EPS && t < rdist) {
+                        light_u /= dot(light_u, light_u);
+                        light_v /= dot(light_v, light_v);
 
-                uint32_t size_before = st.stack_size;
-
-                // from five to eight boxes were hit
-                do {
-                    i = GetFirstBit(mask);
-                    mask = ClearBit(mask, i);
-                    st.push(nodes[cur.index].child[i], dist[i]);
-                } while (mask != 0);
-
-                const int count = int(st.stack_size - size_before + 4);
-                st.sort_topN(count);
-                cur.index = st.pop_index();
-                goto TRAVERSE;
-            }
-        } else {
-            const int light_index = int(cur.index & PRIM_INDEX_BITS);
-            const light_t &l = lights[light_index];
-            if ((l.ray_visibility & RAY_TYPE_SHADOW_BIT) == 0) {
-                continue;
-            }
-            if (l.sky_portal && ray.dist >= 0.0f) {
-                continue;
-            }
-            if (l.type == LIGHT_TYPE_RECT) {
-                const fvec4 light_pos = make_fvec3(l.rect.pos);
-                fvec4 light_u = make_fvec3(l.rect.u), light_v = make_fvec3(l.rect.v);
-                const fvec4 light_forward = normalize(cross(light_u, light_v));
-
-                const float plane_dist = dot(light_forward, light_pos);
-                const float cos_theta = dot(rd, light_forward);
-                const float t = (plane_dist - dot(light_forward, ro)) / fminf(cos_theta, -FLT_EPS);
-
-                if (cos_theta < 0.0f && t > HIT_EPS && t < rdist) {
-                    light_u /= dot(light_u, light_u);
-                    light_v /= dot(light_v, light_v);
-
-                    const auto p = ro + rd * t;
-                    const fvec4 vi = p - light_pos;
-                    const float a1 = dot(light_u, vi);
-                    if (a1 >= -0.5f && a1 <= 0.5f) {
+                        const auto p = ro + rd * t;
+                        const fvec4 vi = p - light_pos;
+                        const float a1 = dot(light_u, vi);
                         const float a2 = dot(light_v, vi);
-                        if (a2 >= -0.5f && a2 <= 0.5f) {
+
+                        if (sqrtf(a1 * a1 + a2 * a2) <= 0.5f) {
                             return 0.0f;
                         }
                     }
                 }
-            } else if (l.type == LIGHT_TYPE_DISK) {
-                const fvec4 light_pos = make_fvec3(l.disk.pos);
-                fvec4 light_u = make_fvec3(l.disk.u), light_v = make_fvec3(l.disk.v);
-
-                const fvec4 light_forward = normalize(cross(light_u, light_v));
-
-                const float plane_dist = dot(light_forward, light_pos);
-                const float cos_theta = dot(rd, light_forward);
-                const float t = safe_div_neg(plane_dist - dot(light_forward, ro), cos_theta);
-
-                if (cos_theta < 0.0f && t > HIT_EPS && t < rdist) {
-                    light_u /= dot(light_u, light_u);
-                    light_v /= dot(light_v, light_v);
-
-                    const auto p = ro + rd * t;
-                    const fvec4 vi = p - light_pos;
-                    const float a1 = dot(light_u, vi);
-                    const float a2 = dot(light_v, vi);
-
-                    if (sqrtf(a1 * a1 + a2 * a2) <= 0.5f) {
-                        return 0.0f;
-                    }
-                }
             }
+            // internal children: swizzle the hit mask into visit order (index XOR with the
+            // direction sign bits = three conditional bit-pair swaps, branchless), descend
+            // into the nearest one and push the rest as one compressed entry
+            const uint32_t internal_hits = uint32_t(mask) & imask;
+            if (internal_hits == 0) {
+                continue;
+            }
+            uint32_t m = internal_hits;
+            uint32_t d = ((m >> 1) ^ m) & 0x55u & f0;
+            m ^= d | (d << 1);
+            d = ((m >> 2) ^ m) & 0x33u & f1;
+            m ^= d | (d << 2);
+            d = ((m >> 4) ^ m) & 0x0Fu & f2;
+            m ^= d | (d << 4);
+            const long k = GetFirstBit(m);
+            const uint32_t slot = uint32_t(k) ^ flip_bits;
+            const uint32_t rest = m & ~(1u << k);
+            if (rest != 0) {
+                st.push(cwbvh_child_base(n), (rest << 8) | imask);
+            }
+            node_ref = cwbvh_internal_child(n, slot);
+            goto TRAVERSE;
         }
     }
     return 1.0f;
@@ -4621,8 +5447,8 @@ float Ray::Ref::IntersectAreaLights(const shadow_ray_t &ray, Span<const light_t>
 
 float Ray::Ref::EvalTriLightFactor(const fvec4 &P, const fvec4 &ro, const uint32_t tri_index,
                                    Span<const light_t> lights, Span<const light_bvh_node_t> nodes) {
-    uint32_t stack[MAX_LTREE_STACK_SIZE];
-    float stack_factors[MAX_LTREE_STACK_SIZE];
+    uint32_t stack[MAX_STACK_SIZE];
+    float stack_factors[MAX_STACK_SIZE];
     uint32_t stack_size = 0;
 
     stack_factors[stack_size] = 1.0f;
@@ -4673,8 +5499,8 @@ float Ray::Ref::EvalTriLightFactor(const fvec4 &P, const fvec4 &ro, const uint32
 
 float Ray::Ref::EvalTriLightFactor(const fvec4 &P, const fvec4 &ro, uint32_t tri_index, Span<const light_t> lights,
                                    Span<const light_wbvh_node_t> nodes) {
-    uint32_t stack[MAX_LTREE_STACK_SIZE];
-    float stack_factors[MAX_LTREE_STACK_SIZE];
+    uint32_t stack[MAX_STACK_SIZE];
+    float stack_factors[MAX_STACK_SIZE];
     uint32_t stack_size = 0;
 
     stack_factors[stack_size] = 1.0f;
@@ -4717,47 +5543,90 @@ float Ray::Ref::EvalTriLightFactor(const fvec4 &P, const fvec4 &ro, uint32_t tri
     return 1.0f;
 }
 
-float Ray::Ref::EvalTriLightFactor(const fvec4 &P, const fvec4 &ro, uint32_t tri_index, Span<const light_t> lights,
-                                   Span<const light_cwbvh_node_t> nodes) {
-    uint32_t stack[MAX_LTREE_STACK_SIZE];
-    float stack_factors[MAX_LTREE_STACK_SIZE];
-    uint32_t stack_size = 0;
+float Ray::Ref::EvalTriLightFactor(const fvec4 &P, const uint32_t tri_index, Span<const light_t> lights,
+                                   Span<const light_cwbvh_node_t> nodes, Span<const uint32_t> leaf_lights) {
+    TraversalStack<MAX_STACK_SIZE, light_cwbvh_stack_entry_t> st;
+    st.push(0u /* root_index */, 0u /* masks_L */);
 
-    stack_factors[stack_size] = 1.0f;
-    stack[stack_size++] = 0;
+    while (!st.empty()) {
+        const light_cwbvh_stack_entry_t cur = st.pop();
+        uint32_t node_ref = cur.child_base;
+        uint32_t L = cur.masks_L >> 16;
 
-    while (stack_size) {
-        const uint32_t cur = stack[--stack_size];
-        const float cur_factor = stack_factors[stack_size];
+        if ((cur.masks_L & 0xFFFFu) != 0) {
+            // resume a tested node: bsf picks the next pending internal child, popc addresses
+            // it from child_base - no node reload, no containment re-test
+            const uint32_t imask = cur.masks_L & 0xFFu;
+            const uint32_t vmask = (cur.masks_L >> 8) & 0xFFu;
+            const long k = GetFirstBit(vmask);
+            const uint32_t rest = vmask & ~(1u << k);
+            if (rest != 0) {
+                st.push(light_cwbvh_stack_entry_t{
+                    cur.child_base,
+                    (rest << 8) | imask | (L << 16),
+                    {cur.q[0], cur.q[1], cur.q[2], cur.q[3], cur.q[4], cur.q[5], cur.q[6], cur.q[7]}});
+            }
+            L += cur.q[k];
+            node_ref = cur.child_base + popc8(imask & ((1u << k) - 1u));
+        }
 
-        if ((cur & LEAF_NODE_BIT) == 0) {
-            long mask = bbox_test_oct(value_ptr(P), nodes[cur]);
-            if (mask) {
-                alignas(16) float importance[8];
-                calc_lnode_importance(nodes[cur], ro, importance);
+    TRAVERSE:
+        if ((node_ref & LEAF_NODE_BIT) == 0) {
+            const light_cwbvh_node_t &n = nodes[node_ref];
+            long mask = bbox_test_oct(value_ptr(P), n);
+            if (!mask) {
+                continue;
+            }
+            fvec4 importance[2];
+            // plane point is surf.P (where the pick CDF is built) but the basis stays unweighted: tri-light
+            // contributions are two-sided (fabsf), zeroing them here inflates BSDF-hit MIS weights instead
+            calc_lnode_importance(n, P, fvec4(0.0f), value_ptr(importance[0]));
 
-                const float total_importance =
-                    hsum(fvec4{&importance[0], vector_aligned} + fvec4{&importance[4], vector_aligned});
-                if (total_importance == 0.0f) {
-                    continue;
+            mask &= ~(simd_cast(importance[0] == 0.0f).movemask() << 0);
+            mask &= ~(simd_cast(importance[1] == 0.0f).movemask() << 4);
+            if (!mask) {
+                continue;
+            }
+
+            const float total_importance = hsum(importance[0] + importance[1]);
+
+            alignas(16) float imp[8];
+            importance[0].store_to(&imp[0], vector_aligned);
+            importance[1].store_to(&imp[4], vector_aligned);
+            uint8_t q[8] = {};
+            for (uint32_t hm = uint32_t(mask); hm != 0;) {
+                const long i = GetFirstBit(hm);
+                hm &= ~(1u << i);
+                q[i] = light_factor_q(imp[i] / total_importance);
+            }
+
+            const uint32_t imask = cwbvh_internal_mask(n);
+            // drain the contained leaf lights right away
+            for (uint32_t lm = uint32_t(mask) & ~imask; lm != 0;) {
+                const long i = GetFirstBit(lm);
+                lm &= ~(1u << i);
+                const uint32_t meta = (n.meta4[i >> 2] >> (8 * (i & 3))) & 0xFFu;
+                const int light_index = int(leaf_lights[n.prim_base + (meta & 0x3Fu)] & PRIM_INDEX_BITS);
+                const light_t &l = lights[light_index];
+                if (l.type == LIGHT_TYPE_TRI && l.tri.tri_index == tri_index) {
+                    // needed triangle found
+                    return light_factor_recip(L + q[i]);
                 }
-
-                do {
-                    const long i = GetFirstBit(mask);
-                    mask = ClearBit(mask, i);
-                    if (importance[i] > 0.0f) {
-                        stack_factors[stack_size] = cur_factor * importance[i] / total_importance;
-                        stack[stack_size++] = nodes[cur].child[i];
-                    }
-                } while (mask != 0);
             }
-        } else {
-            const int light_index = int(cur & PRIM_INDEX_BITS);
-            const light_t &l = lights[light_index];
-            if (l.type == LIGHT_TYPE_TRI && l.tri.tri_index == tri_index) {
-                // needed triangle found
-                return 1.0f / cur_factor;
+            const uint32_t internal_hits = uint32_t(mask) & imask;
+            if (internal_hits == 0) {
+                continue;
             }
+            const long k = GetFirstBit(internal_hits);
+            const uint32_t rest = internal_hits & ~(1u << k);
+            if (rest != 0) {
+                st.push(light_cwbvh_stack_entry_t{cwbvh_child_base(n),
+                                                  (rest << 8) | imask | (L << 16),
+                                                  {q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]}});
+            }
+            L += q[k];
+            node_ref = cwbvh_internal_child(n, k);
+            goto TRAVERSE;
         }
     }
     return 1.0f;
@@ -4874,7 +5743,7 @@ void Ray::Ref::TraceRays(Span<ray_data_t> rays, int min_transp_depth, int max_tr
                    out_inter);
     if (trace_lights && sc.visible_lights_count) {
         if (!sc.light_cwnodes.empty()) {
-            IntersectAreaLights(rays, sc.lights, sc.light_cwnodes, out_inter);
+            IntersectAreaLights(rays, sc.lights, sc.light_cwnodes, sc.light_leaf_prims, out_inter);
         } else {
             IntersectAreaLights(rays, sc.lights, sc.light_nodes, out_inter);
         }
@@ -4894,7 +5763,7 @@ void Ray::Ref::TraceShadowRays(Span<const shadow_ray_t> rays, int max_transp_dep
 
         fvec4 rc = IntersectScene(sh_r, max_transp_depth, sc, node_index, rand_seq, rand_seed, iteration, textures);
         if (sc.blocker_lights_count) {
-            rc *= IntersectAreaLights(sh_r, sc.lights, sc.light_cwnodes);
+            rc *= IntersectAreaLights(sh_r, sc.lights, sc.light_cwnodes, sc.light_leaf_prims);
         }
         rc.set<3>(0.0f);
 

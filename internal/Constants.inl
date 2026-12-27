@@ -1,8 +1,7 @@
 //
 // Global constants
 //
-const int MAX_STACK_SIZE = 48;
-const int MAX_LTREE_STACK_SIZE = 16;
+const int MAX_STACK_SIZE = 64;
 const int MAX_BOUNCES = 128;
 
 const float HIT_BIAS = 0.00001f;
@@ -40,6 +39,8 @@ const int RAND_DIM_LIGHT_PICK = 2;
 const int RAND_DIM_LIGHT = 3;
 const int RAND_DIM_TEX = 4;
 const int RAND_DIM_CACHE = 5;
+// Mix chain pick stream: the intersect-time and shade-time walks must consume the same values
+const int RAND_DIM_MIX_PICK = 6;
 // 6 and 7 reserved for the future use
 const int RAND_DIM_BOUNCE_COUNT = 8; // separate for each bounce
 
@@ -78,7 +79,7 @@ const int NORMALS_TEXTURE = 0;
 const int BASE_TEXTURE = 1;
 const int ROUGH_TEXTURE = 2;
 const int METALLIC_TEXTURE = 3;
-const int SPECULAR_TEXTURE = 4;
+const int IOR_LEVEL_TEXTURE = 4;
 
 const int MIX_MAT1 = 3;
 const int MIX_MAT2 = 4;
@@ -88,6 +89,27 @@ const int MATERIAL_INDEX_BITS = 16383; // 0b0011111111111111
 
 const uint MAT_FLAG_IMP_SAMPLE = (1u << 0u);
 const uint MAT_FLAG_MIX_ADD = (1u << 1u);
+
+//
+// Shading invocation buckets: eShadingNode values (0-6) plus the non-surface cases.
+// The key reads static scene data (tri_materials + material.type) and resolves Mix roots with a
+// chain walk, so every bucket id is a leaf material; slot 4 (Mix) stays empty in both CPU worlds.
+// Sky splits by cone spread: BUCKET_SKY_DEFERRED gets the deferred ShadeSky range pass,
+// BUCKET_SKY_SIMPLE the inline Evaluate_EnvColor body.
+//
+const int BUCKET_MIX = 4; // empty once the key resolves Mix roots (CPU and GPU key both)
+const int BUCKET_SKY_DEFERRED = 7;
+const int BUCKET_AREA_LIGHT = 8;
+const int BUCKET_VOID = 9;
+const int BUCKET_SKY_SIMPLE = 10;
+const int NUM_SHADING_BUCKETS = 11;
+
+// key marker for lanes the SIMD key pass skips (mask-off rays would otherwise classify as sky)
+const int BUCKET_NONE = 15;
+
+// key word layout: (bucket << BUCKET_KEY_SHIFT) | index - index is a material index, 0 for the
+// non-material buckets
+const int BUCKET_KEY_SHIFT = 16;
 
 const int NUM_MIP_LEVELS = 12;
 const int MAX_MIP_LEVEL = NUM_MIP_LEVELS - 1;
@@ -132,6 +154,8 @@ const float HASH_GRID_NORMAL_BIAS = 0.001f;
 const uint RAD_CACHE_SAMPLE_COUNT_THRESHOLD = 2u;
 const uint RAD_CACHE_PROPAGATION_DEPTH = 4u;
 const float RAD_CACHE_RADIANCE_SCALE = 1e3f;
+const float RAD_CACHE_RADIANCE_CLAMP = 4.0e6f;
+const float RAD_CACHE_SAMPLE_COUNT_CLAMP = 60000.0f;
 const uint RAD_CACHE_FRAME_COUNTER_BIT_OFFSET = 0;
 const uint RAD_CACHE_FRAME_COUNTER_BIT_COUNT = 16u;
 const uint RAD_CACHE_FRAME_COUNTER_BIT_MASK = ((1u << RAD_CACHE_FRAME_COUNTER_BIT_COUNT) - 1u);
@@ -156,12 +180,28 @@ const float RAD_CACHE_MIN_ROUGHNESS = 0.4f;
 const int SKY_TRANSMITTANCE_LUT_W = 256;
 const int SKY_TRANSMITTANCE_LUT_H = 64;
 const int SKY_MULTISCATTER_LUT_RES = 32;
-const int SKY_PRE_ATMOSPHERE_SAMPLE_COUNT = 4;
+const int SKY_PRE_ATMOSPHERE_SAMPLE_COUNT = 16;
 const int SKY_MAIN_ATMOSPHERE_SAMPLE_COUNT = 12;
 const int SKY_CLOUDS_SAMPLE_COUNT = 48;
 const float SKY_CLOUDS_HORIZON_CUTOFF = 0.005f;
 const float SKY_CLOUDS_OFFSET_SCALE = 0.00007f;
-const float SKY_MOON_SUN_RELATION = 0.0000001f;
+// sigma_t per density unit; density reads as LWC g/m3, sigma = 0.75*LWC/r_eff_um. Mirrors Eng PT_CLOUD_EXTINCTION
+const float SKY_CLOUD_EXTINCTION = 0.1f;
+// coverage edge sharpness ramp, 0 = soft HZD remap. Mirrors Eng CLOUDS_EDGE_SHARPNESS
+const float SKY_CLOUDS_EDGE_SHARPNESS = 0.92f;
+// Wrenninge MS octaves 1-3 (octave k ~ scattering order k): depth scale and gain inside GetLightEnergy,
+// dl is true tau. Mirrors Eng Constants.inl
+const float SKY_CLOUD_EXP_SCALE_OCT1 = 0.8f;
+const float SKY_CLOUD_EXP_SCALE_OCT2 = 0.2f;
+const float SKY_CLOUD_EXP_SCALE_OCT3 = 0.02f;
+const float SKY_CLOUD_GAIN_OCT1 = 2.1f;
+const float SKY_CLOUD_GAIN_OCT2 = 0.84f;
+const float SKY_CLOUD_GAIN_OCT3 = 0.42f;
+// gain of the air multiscatter LUT term inside the cloud march; the PT has no such term
+const float SKY_CLOUD_AMBIENT_GAIN = 1.0f;
+// Normalizes the mean linear value of the moon texture (~0.318) to the physical lunar albedo (~0.113), so that
+// shading the textured disc matches the analytical MoonIrradiance() term that uses moon_albedo directly
+const float SKY_MOON_TEX_SCALE = 0.356f;
 const float SKY_STARS_THRESHOLD = 14.0f;
 const float SKY_SUN_BLEND_VAL = 0.000005f;
 const float SKY_SUN_MIN_ANGLE = 0.0005f;

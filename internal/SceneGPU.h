@@ -56,10 +56,19 @@ class Scene : public SceneCommon {
   protected:
     friend class NS::Renderer;
 
-    Context *ctx_;
-    bool use_hwrt_ = false, use_bindless_ = false, use_tex_compression_ = false;
+    // ARM GPUs (Apple, Adreno, Mali) lack BC support: all compressed content goes to ASTC there
+    static constexpr bool ARM_PLATFORM =
+#if defined(__aarch64__) || defined(_M_ARM64)
+        true;
+#else
+        false;
+#endif
 
-    SparseStorage<bvh2_node_t, false /* Replicate */> nodes_;
+    Context *ctx_;
+    bool use_hwrt_ = false, use_bindless_ = false, use_tex_compression_ = false, use_astc_ = false;
+
+    SparseStorage<cwbvh_node_t, false /* Replicate */> nodes_;
+    SparseStorage<uint32_t, false /* Replicate */> leaf_prims_;
     SparseStorage<tri_accel_t, false /* Replicate */> tris_;
     SparseStorage<uint32_t, false /* Replicate */> tri_indices_;
     SparseStorage<tri_mat_data_t> tri_materials_;
@@ -69,17 +78,21 @@ class Scene : public SceneCommon {
     SparseStorage<uint32_t> vtx_indices_;
 
     SparseStorage<material_t> materials_;
+    // bucket LUT by material offset (uint32_t(eShadingNode)), written in every push path; TLSF reuse rewrites the entry
+    std::vector<uint32_t> material_buckets_;
+    Buffer material_buckets_buf_;
     SparseStorage<atlas_texture_t> atlas_textures_;
     Cpu::SparseStorage<Image> bindless_textures_;
 
     BindlessTexData bindless_tex_data_;
 
-    ImageAtlas tex_atlases_[8];
+    ImageAtlas tex_atlases_[9];
 
     SparseStorage<light_t> lights_;
     Vector<uint32_t> li_indices_;
     uint32_t visible_lights_count_ = 0, blocker_lights_count_ = 0;
     Vector<light_cwbvh_node_t> light_cwnodes_;
+    Vector<uint32_t> light_leaf_prims_;
     std::vector<uint32_t> dir_lights_; // compacted list of all directional lights
 
     Image sky_transmittance_lut_tex_, sky_multiscatter_lut_tex_;
@@ -100,6 +113,7 @@ class Scene : public SceneCommon {
     mutable float spatial_cache_cam_pos_prev_[3] = {};
 
     uint32_t tlas_root_ = 0xffffffff, tlas_block_ = 0xffffffff;
+    uint32_t tlas_leaf_prims_block_ = 0xffffffff;
 
     bvh_node_t tlas_root_node_ = {};
 
@@ -107,7 +121,7 @@ class Scene : public SceneCommon {
 
     struct MeshBlas {
         AccStructure acc;
-        uint32_t geo_index, geo_count;
+        uint32_t geo_index, geo_count; // Metal has no geometry table: unused there, so keep them defined
         FreelistAlloc::Allocation mem_alloc;
     };
     Cpu::SparseStorage<MeshBlas> rt_mesh_blases_;
@@ -141,7 +155,13 @@ class Scene : public SceneCommon {
     void PrepareEnvMapQTree_nolock(const std::function<void(int, int, ParallelForFunction &&)> &parallel_for);
     void GenerateTextureMips_nolock();
     void PrepareBindlessTextures_nolock();
-    std::pair<uint32_t, uint32_t> Build_HWRT_BLAS_nolock(uint32_t vert_index, uint32_t vert_count);
+    // per-backend pieces of PrepareBindlessTextures_nolock: the descriptor/argument mechanism
+    bool InitBindlessArray_nolock(); // false = skip the whole setup (e.g. backend in atlas mode)
+    void SetBindlessTextureSlot_nolock(uint32_t index, const Image &tex);
+    void ClearBindlessTextureSlot_nolock(uint32_t index);
+    void TransitionBindlessTextures_nolock();
+    std::pair<uint32_t, uint32_t> Build_HWRT_BLAS_nolock(uint32_t vert_index, uint32_t vert_count,
+                                                         eBVHBuildQuality quality);
     void Rebuild_HWRT_TLAS_nolock();
 
     TextureHandle AddAtlasTexture_nolock(const tex_desc_t &t);
@@ -151,7 +171,7 @@ class Scene : public SceneCommon {
     void _insert_mem_barrier(void *cmdbuf);
 
     template <typename T, int N>
-    static void WriteTextureMips(const color_t<T, N> data[], const int _res[2], int mip_count, bool compress,
+    static void WriteTextureMips(const color_t<T, N> data[], const int _res[2], int mip_count, eFormat fmt,
                                  uint8_t out_data[], uint32_t out_size[16]);
 
   public:
@@ -171,6 +191,9 @@ class Scene : public SceneCommon {
     void RemoveTexture(const TextureHandle t) override {
         std::unique_lock<std::shared_timed_mutex> lock(mtx_);
         if (use_bindless_) {
+            // drop the table entry first: the descriptor/arg slot and any cached native handle
+            // would otherwise outlive the Image and be sampled as a dangling reference
+            ClearBindlessTextureSlot_nolock(t._index & 0x00ffffff);
             bindless_textures_.Erase(t._block);
         } else {
             atlas_textures_.Erase(t._block);
@@ -186,6 +209,8 @@ class Scene : public SceneCommon {
         std::unique_lock<std::shared_timed_mutex> lock(mtx_);
         materials_.Erase(m._block);
     }
+
+    void UpdateMaterialBucket_nolock(const uint32_t material_index, const eShadingNode type);
 
     MeshHandle AddMesh(const mesh_desc_t &m) override;
     void RemoveMesh(MeshHandle m) override {
@@ -235,9 +260,12 @@ int round_up(int v, int align);
 inline Ray::NS::Scene::Scene(Context *ctx, const bool use_hwrt, const bool use_bindless, const bool use_tex_compression,
                              const bool use_spatial_cache)
     : ctx_(ctx), use_hwrt_(use_hwrt), use_bindless_(use_bindless), use_tex_compression_(use_tex_compression),
-      nodes_(ctx, "Nodes"), tris_(ctx, "Tris"), tri_indices_(ctx, "Tri Indices"), tri_materials_(ctx, "Tri Materials"),
-      mesh_instances_(ctx, "Mesh Instances"), vertices_(ctx, "Vertices"), vtx_indices_(ctx, "Vtx Indices"),
-      materials_(ctx, "Materials"), atlas_textures_(ctx, "Atlas Textures"), bindless_tex_data_{ctx},
+      use_astc_(use_tex_compression && ctx->astc_supported() && ARM_PLATFORM), nodes_(ctx, "Nodes"),
+      leaf_prims_(ctx, "Leaf Prims"), tris_(ctx, "Tris"), tri_indices_(ctx, "Tri Indices"),
+      tri_materials_(ctx, "Tri Materials"), mesh_instances_(ctx, "Mesh Instances"), vertices_(ctx, "Vertices"),
+      vtx_indices_(ctx, "Vtx Indices"), materials_(ctx, "Materials"),
+      material_buckets_buf_("Material Buckets", ctx, eBufType::Storage, 64u * uint32_t(sizeof(uint32_t))),
+      atlas_textures_(ctx, "Atlas Textures"), bindless_tex_data_{ctx},
       tex_atlases_{{ctx, "Atlas RGBA", eFormat::RGBA8, eFilter::Nearest, TEXTURE_ATLAS_SIZE, TEXTURE_ATLAS_SIZE},
                    {ctx, "Atlas RGB", eFormat::RGB8, eFilter::Nearest, TEXTURE_ATLAS_SIZE, TEXTURE_ATLAS_SIZE},
                    {ctx, "Atlas RG", eFormat::RG8, eFilter::Nearest, TEXTURE_ATLAS_SIZE, TEXTURE_ATLAS_SIZE},
@@ -245,9 +273,11 @@ inline Ray::NS::Scene::Scene(Context *ctx, const bool use_hwrt, const bool use_b
                    {ctx, "Atlas BC1", eFormat::BC1, eFilter::Nearest, TEXTURE_ATLAS_SIZE, TEXTURE_ATLAS_SIZE},
                    {ctx, "Atlas BC3", eFormat::BC3, eFilter::Nearest, TEXTURE_ATLAS_SIZE, TEXTURE_ATLAS_SIZE},
                    {ctx, "Atlas BC4", eFormat::BC4, eFilter::Nearest, TEXTURE_ATLAS_SIZE, TEXTURE_ATLAS_SIZE},
-                   {ctx, "Atlas BC5", eFormat::BC5, eFilter::Nearest, TEXTURE_ATLAS_SIZE, TEXTURE_ATLAS_SIZE}},
+                   {ctx, "Atlas BC5", eFormat::BC5, eFilter::Nearest, TEXTURE_ATLAS_SIZE, TEXTURE_ATLAS_SIZE},
+                   {ctx, "Atlas ASTC", ctx->astc_supported() ? eFormat::ASTC_4x4 : eFormat::RGBA8, eFilter::Nearest,
+                    TEXTURE_ATLAS_SIZE, TEXTURE_ATLAS_SIZE}},
       lights_(ctx, "Lights"), li_indices_(ctx, "LI Indices"), light_cwnodes_(ctx, "Light CWNodes"),
-      spatial_cache_entries_(ctx, "Spatial Cache Entries"),
+      light_leaf_prims_(ctx, "Light Leaf Prims"), spatial_cache_entries_(ctx, "Spatial Cache Entries"),
       spatial_cache_voxels_curr_(ctx, "Spatial Cache Voxels (1/2)"),
       spatial_cache_voxels_prev_(ctx, "Spatial Cache Voxels (2/2)") {
     SceneBase::log_ = ctx->log();
@@ -304,11 +334,11 @@ inline Ray::TextureHandle Ray::NS::Scene::AddAtlasTexture_nolock(const tex_desc_
             }
 
             tex_data = repacked_normalmap.get();
-            t.atlas = use_compression ? 7 : 2;
+            t.atlas = use_compression ? (use_astc_ ? 8 : 7) : 2;
         }
     } else if (_t.format == eTextureFormat::RGB888) {
         if (!_t.is_normalmap) {
-            t.atlas = use_compression ? 5 : 1;
+            t.atlas = use_compression ? (use_astc_ ? 8 : 5) : 1;
             t.height |= ATLAS_TEX_YCOCG_BIT;
         } else {
             // TODO: get rid of this allocation
@@ -322,10 +352,10 @@ inline Ray::TextureHandle Ray::NS::Scene::AddAtlasTexture_nolock(const tex_desc_
             }
 
             tex_data = repacked_normalmap.get();
-            t.atlas = use_compression ? 7 : 2;
+            t.atlas = use_compression ? (use_astc_ ? 8 : 7) : 2;
         }
     } else if (_t.format == eTextureFormat::RG88) {
-        t.atlas = use_compression ? 7 : 2;
+        t.atlas = use_compression ? (use_astc_ ? 8 : 7) : 2;
         reconstruct_z = _t.is_normalmap;
 
         const bool invert_y = _t.is_normalmap && (_t.convention == eTextureConvention::DX);
@@ -340,7 +370,7 @@ inline Ray::TextureHandle Ray::NS::Scene::AddAtlasTexture_nolock(const tex_desc_
             tex_data = repacked_normalmap.get();
         }
     } else if (_t.format == eTextureFormat::R8) {
-        t.atlas = use_compression ? 6 : 3;
+        t.atlas = use_compression ? (use_astc_ ? 8 : 6) : 3;
     } else {
         const bool flip_vertical = (_t.convention == eTextureConvention::DX);
         const bool invert_green = (_t.convention == eTextureConvention::DX) && _t.is_normalmap;
@@ -402,9 +432,15 @@ inline Ray::TextureHandle Ray::NS::Scene::AddAtlasTexture_nolock(const tex_desc_
         int page = -1, pos[2] = {};
         if (t.atlas == 0) {
             page = tex_atlases_[0].Allocate<uint8_t, 4>(reinterpret_cast<const color_rgba8_t *>(tex_data), res, pos);
-        } else if (t.atlas == 1 || t.atlas == 5) {
-            page =
-                tex_atlases_[t.atlas].Allocate<uint8_t, 3>(reinterpret_cast<const color_rgb8_t *>(tex_data), res, pos);
+        } else if (t.atlas == 1 || t.atlas == 5 || t.atlas == 8) {
+            if (t.atlas == 8 && _t.format == eTextureFormat::R8) {
+                page = tex_atlases_[8].Allocate<uint8_t, 1>(reinterpret_cast<const color_r8_t *>(tex_data), res, pos);
+            } else if (t.atlas == 8 && (_t.format == eTextureFormat::RG88 || _t.is_normalmap)) {
+                page = tex_atlases_[8].Allocate<uint8_t, 2>(reinterpret_cast<const color_rg8_t *>(tex_data), res, pos);
+            } else {
+                page = tex_atlases_[t.atlas].Allocate<uint8_t, 3>(reinterpret_cast<const color_rgb8_t *>(tex_data), res,
+                                                                  pos);
+            }
         } else if (t.atlas == 2 || t.atlas == 7) {
             page =
                 tex_atlases_[t.atlas].Allocate<uint8_t, 2>(reinterpret_cast<const color_rg8_t *>(tex_data), res, pos);
@@ -432,7 +468,18 @@ inline Ray::TextureHandle Ray::NS::Scene::AddAtlasTexture_nolock(const tex_desc_
         // We have to generate mips here as uncompressed data will be lost
 
         int pages[16], positions[16][2];
-        if (_t.format == eTextureFormat::RGBA8888) {
+        if (t.atlas == 8) { // ASTC atlas: dispatch by packed channel count, data already repacked (YCoCg / RG / R)
+            if (_t.format == eTextureFormat::R8) {
+                tex_atlases_[8].AllocateMips<uint8_t, 1>(reinterpret_cast<const color_r8_t *>(tex_data), res,
+                                                         NUM_MIP_LEVELS - 1, pages, positions);
+            } else if (_t.format == eTextureFormat::RG88 || _t.is_normalmap) {
+                tex_atlases_[8].AllocateMips<uint8_t, 2>(reinterpret_cast<const color_rg8_t *>(tex_data), res,
+                                                         NUM_MIP_LEVELS - 1, pages, positions);
+            } else {
+                tex_atlases_[8].AllocateMips<uint8_t, 3>(reinterpret_cast<const color_rgb8_t *>(tex_data), res,
+                                                         NUM_MIP_LEVELS - 1, pages, positions);
+            }
+        } else if (_t.format == eTextureFormat::RGBA8888) {
             tex_atlases_[t.atlas].AllocateMips<uint8_t, 4>(reinterpret_cast<const color_rgba8_t *>(_t.data.data()), res,
                                                            NUM_MIP_LEVELS - 1, pages, positions);
         } else if (_t.format == eTextureFormat::RGB888) {
@@ -456,10 +503,10 @@ inline Ray::TextureHandle Ray::NS::Scene::AddAtlasTexture_nolock(const tex_desc_
     }
 
     log_->Info("Ray: Texture '%s' loaded (atlas = %i, %ix%i)", _t.name.data(), int(t.atlas), _t.w, _t.h);
-    log_->Info("Ray: Atlasses are (RGBA[%i], RGB[%i], RG[%i], R[%i], BC1[%i], BC3[%i], BC4[%i], BC5[%i])",
+    log_->Info("Ray: Atlasses are (RGBA[%i], RGB[%i], RG[%i], R[%i], BC1[%i], BC3[%i], BC4[%i], BC5[%i], ASTC[%i])",
                tex_atlases_[0].page_count(), tex_atlases_[1].page_count(), tex_atlases_[2].page_count(),
                tex_atlases_[3].page_count(), tex_atlases_[4].page_count(), tex_atlases_[5].page_count(),
-               tex_atlases_[6].page_count(), tex_atlases_[7].page_count());
+               tex_atlases_[6].page_count(), tex_atlases_[7].page_count(), tex_atlases_[8].page_count());
 
     const std::pair<uint32_t, uint32_t> at = atlas_textures_.push(t);
     return TextureHandle{at.first, at.second};
@@ -511,10 +558,17 @@ inline Ray::TextureHandle Ray::NS::Scene::AddBindlessTexture_nolock(const tex_de
 
             if (use_compression) {
                 src_fmt = eFormat::RG8;
-                fmt = eFormat::BC5;
-                data_size[0] = GetRequiredMemory_BC5(_t.w, _t.h, ImageDataPitchAlignment);
-                CompressImage_BC5<2>(&repacked_data[0], _t.w, _t.h, stage_data,
-                                     GetRequiredMemory_BC5(_t.w, 1, ImageDataPitchAlignment));
+                if (use_astc_) {
+                    fmt = eFormat::ASTC_4x4;
+                    data_size[0] = GetRequiredMemory_ASTC4x4(_t.w, _t.h, ImageDataPitchAlignment);
+                    CompressImage_ASTC4x4_RG<2>(&repacked_data[0], _t.w, _t.h, stage_data,
+                                                GetRequiredMemory_ASTC4x4(_t.w, 1, ImageDataPitchAlignment));
+                } else {
+                    fmt = eFormat::BC5;
+                    data_size[0] = GetRequiredMemory_BC5(_t.w, _t.h, ImageDataPitchAlignment);
+                    CompressImage_BC5<2>(&repacked_data[0], _t.w, _t.h, stage_data,
+                                         GetRequiredMemory_BC5(_t.w, 1, ImageDataPitchAlignment));
+                }
             } else {
                 src_fmt = fmt = eFormat::RG8;
                 data_size[0] = round_up(_t.w * 2, ImageDataPitchAlignment) * _t.h;
@@ -532,11 +586,20 @@ inline Ray::TextureHandle Ray::NS::Scene::AddBindlessTexture_nolock(const tex_de
                 auto temp_YCoCg = ConvertRGB_to_CoCgxY(_t.data.data(), _t.w, _t.h);
                 is_YCoCg = true;
                 src_fmt = eFormat::RGB8;
-                fmt = eFormat::BC3;
-                data_size[0] = GetRequiredMemory_BC3(_t.w, _t.h, ImageDataPitchAlignment);
-                CompressImage_BC3<true /* Is_YCoCg */>(temp_YCoCg.get(), _t.w, _t.h, stage_data,
-                                                       GetRequiredMemory_BC3(_t.w, 1, ImageDataPitchAlignment));
-            } else if (ctx_->rgb8_unorm_is_supported()) {
+                if (use_astc_) {
+                    fmt = eFormat::ASTC_4x4;
+                    data_size[0] = GetRequiredMemory_ASTC4x4(_t.w, _t.h, ImageDataPitchAlignment);
+                    CompressImage_ASTC4x4_RGBA<4>(temp_YCoCg.get(), _t.w, _t.h, stage_data,
+                                                  GetRequiredMemory_ASTC4x4(_t.w, 1, ImageDataPitchAlignment), true);
+                } else {
+                    fmt = eFormat::BC3;
+                    data_size[0] = GetRequiredMemory_BC3(_t.w, _t.h, ImageDataPitchAlignment);
+                    CompressImage_BC3<true /* Is_YCoCg */>(temp_YCoCg.get(), _t.w, _t.h, stage_data,
+                                                           GetRequiredMemory_BC3(_t.w, 1, ImageDataPitchAlignment));
+                }
+            } else if (ctx_->rgb8_unorm_is_supported() || ctx_->rgb8_promoted_internally()) {
+                // Metal has no RGB8 format: with rgb8_promoted_internally the Image backend
+                // itself stores RGB8 sources as RGBA8, so stage logical RGB8 rows here
                 src_fmt = fmt = eFormat::RGB8;
                 data_size[0] = round_up(_t.w * 3, ImageDataPitchAlignment) * _t.h;
 
@@ -584,10 +647,17 @@ inline Ray::TextureHandle Ray::NS::Scene::AddBindlessTexture_nolock(const tex_de
 
             if (use_compression) {
                 src_fmt = eFormat::RG8;
-                fmt = eFormat::BC5;
-                data_size[0] = GetRequiredMemory_BC5(_t.w, _t.h, ImageDataPitchAlignment);
-                CompressImage_BC5<2>(&repacked_data[0], _t.w, _t.h, stage_data,
-                                     GetRequiredMemory_BC5(_t.w, 1, ImageDataPitchAlignment));
+                if (use_astc_) {
+                    fmt = eFormat::ASTC_4x4;
+                    data_size[0] = GetRequiredMemory_ASTC4x4(_t.w, _t.h, ImageDataPitchAlignment);
+                    CompressImage_ASTC4x4_RG<2>(&repacked_data[0], _t.w, _t.h, stage_data,
+                                                GetRequiredMemory_ASTC4x4(_t.w, 1, ImageDataPitchAlignment));
+                } else {
+                    fmt = eFormat::BC5;
+                    data_size[0] = GetRequiredMemory_BC5(_t.w, _t.h, ImageDataPitchAlignment);
+                    CompressImage_BC5<2>(&repacked_data[0], _t.w, _t.h, stage_data,
+                                         GetRequiredMemory_BC5(_t.w, 1, ImageDataPitchAlignment));
+                }
             } else {
                 src_fmt = fmt = eFormat::RG8;
                 data_size[0] = round_up(_t.w * 2, ImageDataPitchAlignment) * _t.h;
@@ -620,10 +690,17 @@ inline Ray::TextureHandle Ray::NS::Scene::AddBindlessTexture_nolock(const tex_de
     } else if (_t.format == eTextureFormat::R8) {
         if (use_compression) {
             src_fmt = eFormat::R8;
-            fmt = eFormat::BC4;
-            data_size[0] = GetRequiredMemory_BC4(_t.w, _t.h, ImageDataPitchAlignment);
-            CompressImage_BC4<1>(_t.data.data(), _t.w, _t.h, stage_data,
-                                 GetRequiredMemory_BC4(_t.w, 1, ImageDataPitchAlignment));
+            if (use_astc_) {
+                fmt = eFormat::ASTC_4x4;
+                data_size[0] = GetRequiredMemory_ASTC4x4(_t.w, _t.h, ImageDataPitchAlignment);
+                CompressImage_ASTC4x4_R8<1>(_t.data.data(), _t.w, _t.h, stage_data,
+                                            GetRequiredMemory_ASTC4x4(_t.w, 1, ImageDataPitchAlignment));
+            } else {
+                fmt = eFormat::BC4;
+                data_size[0] = GetRequiredMemory_BC4(_t.w, _t.h, ImageDataPitchAlignment);
+                CompressImage_BC4<1>(_t.data.data(), _t.w, _t.h, stage_data,
+                                     GetRequiredMemory_BC4(_t.w, 1, ImageDataPitchAlignment));
+            }
         } else {
             src_fmt = fmt = eFormat::R8;
             data_size[0] = round_up(_t.w, ImageDataPitchAlignment) * _t.h;
@@ -680,19 +757,19 @@ inline Ray::TextureHandle Ray::NS::Scene::AddBindlessTexture_nolock(const tex_de
         if (src_fmt == eFormat::RGBA8) {
             const auto *rgba_data =
                 reinterpret_cast<const color_rgba8_t *>(repacked_data ? repacked_data.get() : _t.data.data());
-            WriteTextureMips(rgba_data, res, mip_count, use_compression, stage_data, data_size);
+            WriteTextureMips(rgba_data, res, mip_count, fmt, stage_data, data_size);
         } else if (src_fmt == eFormat::RGB8) {
             const auto *rgb_data =
                 reinterpret_cast<const color_rgb8_t *>(repacked_data ? repacked_data.get() : _t.data.data());
-            WriteTextureMips(rgb_data, res, mip_count, use_compression, stage_data, data_size);
+            WriteTextureMips(rgb_data, res, mip_count, fmt, stage_data, data_size);
         } else if (src_fmt == eFormat::RG8) {
             const auto *rg_data =
                 reinterpret_cast<const color_rg8_t *>(repacked_data ? repacked_data.get() : _t.data.data());
-            WriteTextureMips(rg_data, res, mip_count, use_compression, stage_data, data_size);
+            WriteTextureMips(rg_data, res, mip_count, fmt, stage_data, data_size);
         } else if (src_fmt == eFormat::R8) {
             const auto *r_data =
                 reinterpret_cast<const color_r8_t *>(repacked_data ? repacked_data.get() : _t.data.data());
-            WriteTextureMips(r_data, res, mip_count, use_compression, stage_data, data_size);
+            WriteTextureMips(r_data, res, mip_count, fmt, stage_data, data_size);
         }
     }
 
@@ -747,9 +824,34 @@ inline Ray::TextureHandle Ray::NS::Scene::AddBindlessTexture_nolock(const tex_de
     return TextureHandle{ret.first, ret.second};
 }
 
+inline void Ray::NS::Scene::PrepareBindlessTextures_nolock() {
+    if (!InitBindlessArray_nolock()) {
+        if (use_bindless_) {
+            log_->Error("Bindless texture array setup failed, the bindless table will not be usable!");
+        }
+        return;
+    }
+
+    { // Init shared sampler
+        SamplingParams params;
+        params.filter = eFilter::Nearest;
+        params.wrap = eWrap::Repeat;
+
+        bindless_tex_data_.shared_sampler.Init(ctx_, params);
+    }
+
+    TransitionBindlessTextures_nolock();
+
+    for (auto it = bindless_textures_.begin(); it != bindless_textures_.end(); ++it) {
+        SetBindlessTextureSlot_nolock(it.index(), bindless_textures_[it.index()]);
+    }
+}
+
 template <typename T, int N>
 void Ray::NS::Scene::WriteTextureMips(const color_t<T, N> data[], const int _res[2], const int mip_count,
-                                      const bool compress, uint8_t out_data[], uint32_t out_size[16]) {
+                                      const eFormat fmt, uint8_t out_data[], uint32_t out_size[16]) {
+    const bool compress = Ray::IsCompressedFormat(fmt);
+    assert(!compress || N <= 3);
     int src_res[2] = {_res[0], _res[1]};
 
     // TODO: try to get rid of these allocations
@@ -782,21 +884,41 @@ void Ray::NS::Scene::WriteTextureMips(const color_t<T, N> data[], const int _res
         assert(dst_data.size() == (dst_res[0] * dst_res[1]));
 
         out_data += round_up(out_size[i - 1], 4096);
-        if (compress && N <= 3) {
+        if (compress) {
             if (N == 3) {
                 auto temp_YCoCg = ConvertRGB_to_CoCgxY(&dst_data[0].v[0], dst_res[0], dst_res[1]);
 
-                out_size[i] = GetRequiredMemory_BC3(dst_res[0], dst_res[1], ImageDataPitchAlignment);
-                CompressImage_BC3<true /* Is_YCoCg */>(temp_YCoCg.get(), dst_res[0], dst_res[1], out_data,
-                                                       GetRequiredMemory_BC3(dst_res[0], 1, ImageDataPitchAlignment));
+                if (fmt == eFormat::ASTC_4x4) {
+                    out_size[i] = GetRequiredMemory_ASTC4x4(dst_res[0], dst_res[1], ImageDataPitchAlignment);
+                    CompressImage_ASTC4x4_RGBA<4>(temp_YCoCg.get(), dst_res[0], dst_res[1], out_data,
+                                                  GetRequiredMemory_ASTC4x4(dst_res[0], 1, ImageDataPitchAlignment),
+                                                  true);
+                } else {
+                    out_size[i] = GetRequiredMemory_BC3(dst_res[0], dst_res[1], ImageDataPitchAlignment);
+                    CompressImage_BC3<true /* Is_YCoCg */>(
+                        temp_YCoCg.get(), dst_res[0], dst_res[1], out_data,
+                        GetRequiredMemory_BC3(dst_res[0], 1, ImageDataPitchAlignment));
+                }
             } else if (N == 1) {
-                out_size[i] = GetRequiredMemory_BC4(dst_res[0], dst_res[1], ImageDataPitchAlignment);
-                CompressImage_BC4<N>(&dst_data[0].v[0], dst_res[0], dst_res[1], out_data,
-                                     GetRequiredMemory_BC4(dst_res[0], 1, ImageDataPitchAlignment));
+                if (fmt == eFormat::ASTC_4x4) {
+                    out_size[i] = GetRequiredMemory_ASTC4x4(dst_res[0], dst_res[1], ImageDataPitchAlignment);
+                    CompressImage_ASTC4x4_R8<1>(&dst_data[0].v[0], dst_res[0], dst_res[1], out_data,
+                                                GetRequiredMemory_ASTC4x4(dst_res[0], 1, ImageDataPitchAlignment));
+                } else {
+                    out_size[i] = GetRequiredMemory_BC4(dst_res[0], dst_res[1], ImageDataPitchAlignment);
+                    CompressImage_BC4<N>(&dst_data[0].v[0], dst_res[0], dst_res[1], out_data,
+                                         GetRequiredMemory_BC4(dst_res[0], 1, ImageDataPitchAlignment));
+                }
             } else if (N == 2) {
-                out_size[i] = GetRequiredMemory_BC5(dst_res[0], dst_res[1], ImageDataPitchAlignment);
-                CompressImage_BC5<2>(&dst_data[0].v[0], dst_res[0], dst_res[1], out_data,
-                                     GetRequiredMemory_BC5(dst_res[0], 1, ImageDataPitchAlignment));
+                if (fmt == eFormat::ASTC_4x4) {
+                    out_size[i] = GetRequiredMemory_ASTC4x4(dst_res[0], dst_res[1], ImageDataPitchAlignment);
+                    CompressImage_ASTC4x4_RG<2>(&dst_data[0].v[0], dst_res[0], dst_res[1], out_data,
+                                                GetRequiredMemory_ASTC4x4(dst_res[0], 1, ImageDataPitchAlignment));
+                } else {
+                    out_size[i] = GetRequiredMemory_BC5(dst_res[0], dst_res[1], ImageDataPitchAlignment);
+                    CompressImage_BC5<2>(&dst_data[0].v[0], dst_res[0], dst_res[1], out_data,
+                                         GetRequiredMemory_BC5(dst_res[0], 1, ImageDataPitchAlignment));
+                }
             }
         } else {
             out_size[i] = int(dst_res[1] * round_up(dst_res[0] * sizeof(color_t<T, N>), ImageDataPitchAlignment));
@@ -817,22 +939,19 @@ inline Ray::MaterialHandle Ray::NS::Scene::AddMaterial_nolock(const shading_node
     material_t mat = {};
 
     mat.type = m.type;
-    mat.textures[BASE_TEXTURE] = m.base_texture._index;
+    mat.textures[BASE_TEXTURE] = m.base_color.texture._index;
     mat.roughness_unorm = pack_unorm_16(m.roughness);
     mat.textures[ROUGH_TEXTURE] = m.roughness_texture._index;
-    memcpy(&mat.base_color[0], &m.base_color[0], 3 * sizeof(float));
+    memcpy(&mat.base_color[0], &m.base_color.color[0], 3 * sizeof(float));
     mat.ior = m.ior;
     mat.tangent_rotation = 0.0f;
     mat.flags = 0;
 
     if (m.type == eShadingNode::Diffuse) {
-        mat.sheen_unorm = pack_unorm_16(clamp(0.5f * m.sheen, 0.0f, 1.0f));
-        mat.sheen_tint_unorm = pack_unorm_16(clamp(m.tint, 0.0f, 1.0f));
-        mat.textures[METALLIC_TEXTURE] = m.metallic_texture._index;
     } else if (m.type == eShadingNode::Glossy) {
         mat.tangent_rotation = 2.0f * PI * m.anisotropic_rotation;
         mat.textures[METALLIC_TEXTURE] = m.metallic_texture._index;
-        mat.tint_unorm = pack_unorm_16(clamp(m.tint, 0.0f, 1.0f));
+        // mat.specular_tint_unorm = pack_unorm_16(clamp(m.tint, 0.0f, 1.0f));
     } else if (m.type == eShadingNode::Refractive) {
     } else if (m.type == eShadingNode::Emissive) {
         mat.strength = m.strength;
@@ -853,53 +972,78 @@ inline Ray::MaterialHandle Ray::NS::Scene::AddMaterial_nolock(const shading_node
     mat.normal_map_strength_unorm = pack_unorm_16(clamp(m.normal_map_intensity, 0.0f, 1.0f));
 
     const std::pair<uint32_t, uint32_t> mi = materials_.push(mat);
+    UpdateMaterialBucket_nolock(mi.first, m.type);
     return MaterialHandle{mi.first, mi.second};
+}
+
+inline void Ray::NS::Scene::UpdateMaterialBucket_nolock(const uint32_t material_index, const eShadingNode type) {
+    if (material_index >= material_buckets_.size()) {
+        material_buckets_.resize(material_index + 1, uint32_t(eShadingNode::Diffuse));
+        material_buckets_buf_.Resize(uint32_t(material_buckets_.size()) * uint32_t(sizeof(uint32_t)));
+    }
+    material_buckets_[material_index] = uint32_t(type);
+
+    CommandBuffer cmd_buf = BegSingleTimeCommands(ctx_->api(), ctx_->device(), ctx_->temp_command_pool());
+    Buffer temp_buf = Buffer("Temp staging buf", ctx_, eBufType::Upload, sizeof(uint32_t));
+    *reinterpret_cast<uint32_t *>(temp_buf.Map()) = uint32_t(type);
+    temp_buf.Unmap();
+    material_buckets_buf_.UpdateSubRegion(material_index * uint32_t(sizeof(uint32_t)), uint32_t(sizeof(uint32_t)),
+                                          temp_buf, 0, cmd_buf);
+    EndSingleTimeCommands(ctx_->api(), ctx_->device(), ctx_->graphics_queue(), cmd_buf, ctx_->temp_command_pool());
+    temp_buf.FreeImmediate();
 }
 
 inline Ray::MaterialHandle Ray::NS::Scene::AddMaterial(const principled_mat_desc_t &m) {
     material_t main_mat = {};
 
     main_mat.type = eShadingNode::Principled;
-    main_mat.textures[BASE_TEXTURE] = m.base_texture._index;
-    memcpy(&main_mat.base_color[0], &m.base_color[0], 3 * sizeof(float));
-    main_mat.sheen_unorm = pack_unorm_16(clamp(0.5f * m.sheen, 0.0f, 1.0f));
-    main_mat.sheen_tint_unorm = pack_unorm_16(clamp(m.sheen_tint, 0.0f, 1.0f));
-    main_mat.roughness_unorm = pack_unorm_16(clamp(m.roughness, 0.0f, 1.0f));
-    main_mat.tangent_rotation = 2.0f * PI * clamp(m.anisotropic_rotation, 0.0f, 1.0f);
-    main_mat.textures[ROUGH_TEXTURE] = m.roughness_texture._index;
-    main_mat.metallic_unorm = pack_unorm_16(clamp(m.metallic, 0.0f, 1.0f));
-    main_mat.textures[METALLIC_TEXTURE] = m.metallic_texture._index;
-    main_mat.ior = m.ior;
+    main_mat.textures[BASE_TEXTURE] = m.base_color.texture._index;
+    memcpy(&main_mat.base_color[0], &m.base_color.color[0], 3 * sizeof(float));
     main_mat.flags = 0;
-    main_mat.transmission_unorm = pack_unorm_16(clamp(m.transmission, 0.0f, 1.0f));
-    main_mat.transmission_roughness_unorm = pack_unorm_16(clamp(m.transmission_roughness, 0.0f, 1.0f));
-    main_mat.textures[NORMALS_TEXTURE] = m.normal_map._index;
-    main_mat.normal_map_strength_unorm = pack_unorm_16(clamp(m.normal_map_intensity, 0.0f, 1.0f));
-    main_mat.anisotropic_unorm = pack_unorm_16(clamp(m.anisotropic, 0.0f, 1.0f));
-    main_mat.specular_unorm = pack_unorm_16(clamp(m.specular, 0.0f, 1.0f));
-    main_mat.textures[SPECULAR_TEXTURE] = m.specular_texture._index;
-    main_mat.specular_tint_unorm = pack_unorm_16(clamp(m.specular_tint, 0.0f, 1.0f));
-    main_mat.clearcoat_unorm = pack_unorm_16(clamp(m.clearcoat, 0.0f, 1.0f));
-    main_mat.clearcoat_roughness_unorm = pack_unorm_16(clamp(m.clearcoat_roughness, 0.0f, 1.0f));
+    main_mat.diffuse_roughness_unorm = pack_unorm_16(clamp(m.diffuse.roughness, 0.0f, 1.0f));
+    main_mat.sheen_unorm = pack_unorm_16(clamp(m.sheen.weight, 0.0f, 1.0f));
+    main_mat.sheen_roughness_unorm = pack_unorm_16(clamp(m.sheen.roughness, 0.0f, 1.0f));
+    main_mat.sheen_tint_unorm[0] = pack_unorm_16(clamp(m.sheen.tint.color[0], 0.0f, 1.0f));
+    main_mat.sheen_tint_unorm[1] = pack_unorm_16(clamp(m.sheen.tint.color[1], 0.0f, 1.0f));
+    main_mat.sheen_tint_unorm[2] = pack_unorm_16(clamp(m.sheen.tint.color[2], 0.0f, 1.0f));
+    main_mat.roughness_unorm = pack_unorm_16(clamp(m.roughness.value, 0.0f, 1.0f));
+    main_mat.textures[ROUGH_TEXTURE] = m.roughness.texture._index;
+    main_mat.tangent_rotation = 2.0f * PI * clamp(m.specular.anisotropic_rotation, 0.0f, 1.0f);
+    main_mat.metallic_unorm = pack_unorm_16(clamp(m.metallic.value, 0.0f, 1.0f));
+    main_mat.textures[METALLIC_TEXTURE] = m.metallic.texture._index;
+    main_mat.ior = m.ior;
+    main_mat.transmission_unorm = pack_unorm_16(clamp(m.transmission.weight, 0.0f, 1.0f));
+    main_mat.textures[NORMALS_TEXTURE] = m.normal_map.texture._index;
+    main_mat.normal_map_strength_unorm = pack_unorm_16(clamp(m.normal_map.value, 0.0f, 1.0f));
+    main_mat.anisotropic_unorm = pack_unorm_16(clamp(m.specular.anisotropic, 0.0f, 1.0f));
+    main_mat.ior_level_unorm = pack_unorm_16(clamp(m.specular.ior_level.value, 0.0f, 1.0f));
+    main_mat.textures[IOR_LEVEL_TEXTURE] = m.specular.ior_level.texture._index;
+    main_mat.specular_tint_unorm[0] = pack_unorm_16(clamp(m.specular.tint.color[0], 0.0f, 1.0f));
+    main_mat.specular_tint_unorm[1] = pack_unorm_16(clamp(m.specular.tint.color[1], 0.0f, 1.0f));
+    main_mat.specular_tint_unorm[2] = pack_unorm_16(clamp(m.specular.tint.color[2], 0.0f, 1.0f));
+    main_mat.coat_weight_unorm = pack_unorm_16(clamp(m.coat.weight, 0.0f, 1.0f));
+    main_mat.coat_roughness_unorm = pack_unorm_16(clamp(m.coat.roughness, 0.0f, 1.0f));
+    main_mat.coat_ior = m.coat.ior;
 
     const std::pair<uint32_t, uint32_t> mi = materials_.push(main_mat);
+    UpdateMaterialBucket_nolock(mi.first, eShadingNode::Principled);
     auto root_node = MaterialHandle{mi.first, mi.second};
     MaterialHandle emissive_node = InvalidMaterialHandle, transparent_node = InvalidMaterialHandle;
 
-    if (m.emission_strength > 0.0f &&
-        (m.emission_color[0] > 0.0f || m.emission_color[1] > 0.0f || m.emission_color[2] > 0.0f)) {
+    if (m.emission.strength > 0.0f &&
+        (m.emission.color.color[0] > 0.0f || m.emission.color.color[1] > 0.0f || m.emission.color.color[2] > 0.0f)) {
         shading_node_desc_t emissive_desc;
         emissive_desc.type = eShadingNode::Emissive;
 
-        memcpy(emissive_desc.base_color, m.emission_color, 3 * sizeof(float));
-        emissive_desc.base_texture = m.emission_texture;
-        emissive_desc.strength = m.emission_strength;
-        emissive_desc.importance_sample = m.importance_sample;
+        memcpy(emissive_desc.base_color.color, m.emission.color.color, 3 * sizeof(float));
+        emissive_desc.base_color.texture = m.emission.color.texture;
+        emissive_desc.strength = m.emission.strength;
+        emissive_desc.importance_sample = m.emission.importance_sample;
 
         emissive_node = AddMaterial(emissive_desc);
     }
 
-    if (m.alpha != 1.0f || m.alpha_texture != InvalidTextureHandle) {
+    if (m.alpha.value != 1.0f || m.alpha.texture != InvalidTextureHandle) {
         shading_node_desc_t transparent_desc;
         transparent_desc.type = eShadingNode::Transparent;
 
@@ -912,7 +1056,7 @@ inline Ray::MaterialHandle Ray::NS::Scene::AddMaterial(const principled_mat_desc
         } else {
             shading_node_desc_t mix_node;
             mix_node.type = eShadingNode::Mix;
-            mix_node.base_texture = InvalidTextureHandle;
+            mix_node.base_color.texture = InvalidTextureHandle;
             mix_node.strength = 0.5f;
             mix_node.ior = 0.0f;
             mix_node.mix_add = true;
@@ -925,13 +1069,13 @@ inline Ray::MaterialHandle Ray::NS::Scene::AddMaterial(const principled_mat_desc
     }
 
     if (transparent_node != InvalidMaterialHandle) {
-        if (root_node == InvalidMaterialHandle || m.alpha == 0.0f) {
+        if (root_node == InvalidMaterialHandle || m.alpha.value == 0.0f) {
             root_node = transparent_node;
         } else {
             shading_node_desc_t mix_node;
             mix_node.type = eShadingNode::Mix;
-            mix_node.base_texture = m.alpha_texture;
-            mix_node.strength = m.alpha;
+            mix_node.base_color.texture = m.alpha.texture;
+            mix_node.strength = m.alpha.value;
             mix_node.ior = 0.0f;
 
             mix_node.mix_materials[0] = transparent_node;
@@ -950,12 +1094,7 @@ inline Ray::MeshHandle Ray::NS::Scene::AddMesh(const mesh_desc_t &_m) {
     std::vector<uint32_t> new_tri_indices;
     std::vector<uint32_t> new_vtx_indices;
 
-    bvh_settings_t s;
-    s.oversplit_threshold = -1.0f;
-    s.allow_spatial_splits = _m.allow_spatial_splits;
-    s.use_fast_bvh_build = _m.use_fast_bvh_build;
-    s.min_primitives_in_leaf = 8;
-    s.primitive_alignment = 2;
+    const bvh_settings_t s = mesh_bvh_settings(_m.bvh_quality);
 
     fvec4 bbox_min{FLT_MAX}, bbox_max{-FLT_MAX};
 
@@ -976,9 +1115,12 @@ inline Ray::MeshHandle Ray::NS::Scene::AddMesh(const mesh_desc_t &_m) {
             bbox_max = max(bbox_max, max(p[0], max(p[1], p[2])));
         }
     } else {
+        const uint64_t t1 = GetTimeMs();
         aligned_vector<mtri_accel_t> _unused;
         PreprocessMesh(_m.vtx_positions, _m.vtx_indices, _m.base_vertex, s, new_nodes, new_tris, new_tri_indices,
                        _unused);
+        log_->Info("Ray: Mesh \'%s\' preprocessed in %lldms", !_m.name.empty() ? _m.name.data() : "(unknown)",
+                   (long long)(GetTimeMs() - t1));
 
         memcpy(value_ptr(bbox_min), new_nodes[0].bbox_min, 3 * sizeof(float));
         memcpy(value_ptr(bbox_max), new_nodes[0].bbox_max, 3 * sizeof(float));
@@ -1088,9 +1230,10 @@ inline Ray::MeshHandle Ray::NS::Scene::AddMesh(const mesh_desc_t &_m) {
     vtx_indices_.Set(vtx_indices_index.first, uint32_t(new_vtx_indices.size()), new_vtx_indices.data());
 
     std::pair<uint32_t, uint32_t> tris_index = {}, tri_indices_index = {}, nodes_index = {0xffffffff, 0xffffffff};
+    std::pair<uint32_t, uint32_t> leaf_prims_index = {0xffffffff, 0xffffffff};
     if (use_hwrt_) {
         tris_index = trimat_index;
-        nodes_index = Build_HWRT_BLAS_nolock(vtx_indices_index.first, uint32_t(new_vtx_indices.size()));
+        nodes_index = Build_HWRT_BLAS_nolock(vtx_indices_index.first, uint32_t(new_vtx_indices.size()), _m.bvh_quality);
     } else {
         tris_index = tris_.Allocate(&new_tris[0], uint32_t(new_tris.size()));
         tri_indices_index = tri_indices_.Allocate(&new_tri_indices[0], uint32_t(new_tri_indices.size()));
@@ -1098,27 +1241,31 @@ inline Ray::MeshHandle Ray::NS::Scene::AddMesh(const mesh_desc_t &_m) {
         assert(tri_indices_index.second == tris_index.second);
         assert(trimat_index.second == tris_index.second);
 
-        std::vector<bvh2_node_t> new_bvh2_nodes;
-        ConvertToBVH2(new_nodes, new_bvh2_nodes);
+        aligned_vector<cwbvh_node_t> new_cwnodes;
+        std::vector<uint32_t> temp_leaf_prims; // meta4 leaf payloads (leaf children's prim refs)
+        new_cwnodes.reserve(new_nodes.size() / 8);
+        FlattenCompactBVH_r(new_nodes, 0, new_cwnodes, temp_leaf_prims);
 
-        nodes_index = nodes_.Allocate(nullptr, uint32_t(new_bvh2_nodes.size()));
+        // the payloads are mesh-local prim refs - offset them like the leaf child refs below
+        for (uint32_t &lp : temp_leaf_prims) {
+            lp = (lp & PRIM_INDEX_BITS) + tri_indices_index.first;
+        }
+
+        nodes_index = nodes_.Allocate(nullptr, uint32_t(new_cwnodes.size()));
+        leaf_prims_index = leaf_prims_.Allocate(temp_leaf_prims.data(), uint32_t(temp_leaf_prims.size()));
 
         // offset nodes and primitives
-        for (bvh2_node_t &n : new_bvh2_nodes) {
-            if ((n.left_child & BVH2_PRIM_COUNT_BITS) == 0) {
-                assert(n.left_child < new_bvh2_nodes.size());
-                n.left_child += nodes_index.first;
-            } else {
-                n.left_child += tri_indices_index.first;
+        for (uint32_t i = 0; i < uint32_t(new_cwnodes.size()); ++i) {
+            cwbvh_node_t &n = new_cwnodes[i];
+            if (cwbvh_internal_mask(n) != 0) {
+                // child_base is packed into 24 bits (see cwbvh_node_t)
+                assert(cwbvh_child_base(n) + nodes_index.first < (1u << 24));
+                n.child_base_imask += nodes_index.first;
             }
-            if ((n.right_child & BVH2_PRIM_COUNT_BITS) == 0) {
-                assert(n.right_child < new_bvh2_nodes.size());
-                n.right_child += nodes_index.first;
-            } else {
-                n.right_child += tri_indices_index.first;
-            }
+            // meta4 leaf drain: prim_base is the base of the node's leaf payload block
+            n.prim_base += leaf_prims_index.first;
         }
-        nodes_.Set(nodes_index.first, uint32_t(new_bvh2_nodes.size()), new_bvh2_nodes.data());
+        nodes_.Set(nodes_index.first, uint32_t(new_cwnodes.size()), new_cwnodes.data());
     }
 
     // add mesh
@@ -1137,6 +1284,9 @@ inline Ray::MeshHandle Ray::NS::Scene::AddMesh(const mesh_desc_t &_m) {
     m.vert_data_index = vtx_index.first;
     m.vert_data_block = vtx_index.second;
 
+    m.leaf_prims_index = leaf_prims_index.first;
+    m.leaf_prims_block = leaf_prims_index.second;
+
     const std::pair<uint32_t, uint32_t> mesh_index = meshes_.push(m);
     return MeshHandle{mesh_index.first, mesh_index.second};
 }
@@ -1147,6 +1297,7 @@ inline void Ray::NS::Scene::RemoveMesh_nolock(const MeshHandle i) {
     const uint32_t node_index = m.node_index, node_block = m.node_block;
     const uint32_t tris_block = m.tris_block;
     const uint32_t vert_block = m.vert_block, vert_data_block = m.vert_data_block;
+    const uint32_t leaf_prims_block = m.leaf_prims_block;
 
     meshes_.Erase(i._block);
 
@@ -1162,15 +1313,24 @@ inline void Ray::NS::Scene::RemoveMesh_nolock(const MeshHandle i) {
     }
 
     if (use_hwrt_) {
-        { // release struct memory
+        // release struct memory (MTL AS objects free via AccStructure's dtor; no pool backing them).
+        // Sentinel node_index means the BLAS build failed - indexing rt_mesh_blases_ would be OOB.
+        if (node_index != 0xffffffff) {
             const MeshBlas &blas = rt_mesh_blases_[node_index];
-            rt_blas_mem_alloc_.Free(blas.mem_alloc.block);
+            if (blas.mem_alloc.block != 0xffffffff) {
+                rt_blas_mem_alloc_.Free(blas.mem_alloc.block);
+            }
         }
-        rt_mesh_blases_.Erase(node_block);
+        if (node_block != 0xffffffff) {
+            rt_mesh_blases_.Erase(node_block);
+        }
     } else {
         tris_.Erase(tris_block);
         tri_indices_.Erase(tris_block);
         nodes_.Erase(node_block);
+        if (leaf_prims_block != 0xffffffff) {
+            leaf_prims_.Erase(leaf_prims_block);
+        }
     }
     tri_materials_.Erase(tris_block);
     vertices_.Erase(vert_data_block);
@@ -1600,6 +1760,10 @@ inline void Ray::NS::Scene::Finalize(const std::function<void(int, int, Parallel
 inline void Ray::NS::Scene::Rebuild_SWRT_TLAS_nolock() {
     if (tlas_root_ != 0xffffffff) {
         nodes_.Erase(tlas_block_);
+        if (tlas_leaf_prims_block_ != 0xffffffff) {
+            leaf_prims_.Erase(tlas_leaf_prims_block_);
+            tlas_leaf_prims_block_ = 0xffffffff;
+        }
         tlas_root_ = tlas_block_ = 0xffffffff;
     }
 
@@ -1628,27 +1792,36 @@ inline void Ray::NS::Scene::Rebuild_SWRT_TLAS_nolock() {
     std::vector<uint32_t> mi_indices;
     PreprocessPrims_SAH(primitives, {}, s, bvh_nodes, mi_indices);
 
-    std::vector<bvh2_node_t> bvh2_nodes;
-    ConvertToBVH2(bvh_nodes, bvh2_nodes);
+    aligned_vector<cwbvh_node_t> cwnodes;
+    std::vector<uint32_t> temp_leaf_prims; // meta4 leaf payloads (mesh instance references)
+    cwnodes.reserve(bvh_nodes.size() / 8);
+    FlattenCompactBVH_r(bvh_nodes, 0, cwnodes, temp_leaf_prims);
 
-    const std::pair<uint32_t, uint32_t> nodes_index = nodes_.Allocate(nullptr, uint32_t(bvh2_nodes.size()));
-    // offset nodes
-    for (bvh2_node_t &n : bvh2_nodes) {
-        if ((n.left_child & BVH2_PRIM_COUNT_BITS) == 0) {
-            n.left_child += nodes_index.first;
-        } else {
-            n.left_child = (n.left_child & BVH2_PRIM_COUNT_BITS) | mi_indices[n.left_child & BVH2_PRIM_INDEX_BITS];
+    const std::pair<uint32_t, uint32_t> nodes_index = nodes_.Allocate(nullptr, uint32_t(cwnodes.size()));
+    const std::pair<uint32_t, uint32_t> leaf_prims_index =
+        leaf_prims_.Allocate(nullptr, uint32_t(temp_leaf_prims.size()));
+    // offset nodes and primitives
+    for (uint32_t i = 0; i < uint32_t(cwnodes.size()); ++i) {
+        cwbvh_node_t &n = cwnodes[i];
+        if (cwbvh_internal_mask(n) != 0) {
+            // child_base is packed into 24 bits (see cwbvh_node_t)
+            assert(cwbvh_child_base(n) + nodes_index.first < (1u << 24));
+            n.child_base_imask += nodes_index.first;
         }
-        if ((n.right_child & BVH2_PRIM_COUNT_BITS) == 0) {
-            n.right_child += nodes_index.first;
-        } else {
-            n.right_child = (n.right_child & BVH2_PRIM_COUNT_BITS) | mi_indices[n.right_child & BVH2_PRIM_INDEX_BITS];
-        }
+        // meta4 leaf drain: prim_base is the base of the node's leaf payload block
+        n.prim_base += leaf_prims_index.first;
     }
-    nodes_.Set(nodes_index.first, uint32_t(bvh2_nodes.size()), bvh2_nodes.data());
+    nodes_.Set(nodes_index.first, uint32_t(cwnodes.size()), cwnodes.data());
+
+    // meta4 leaf payloads: leaf rank -> mesh instance index
+    for (uint32_t &lp : temp_leaf_prims) {
+        lp = mi_indices[lp & PRIM_INDEX_BITS];
+    }
+    leaf_prims_.Set(leaf_prims_index.first, uint32_t(temp_leaf_prims.size()), temp_leaf_prims.data());
 
     tlas_root_ = nodes_index.first;
     tlas_block_ = nodes_index.second;
+    tlas_leaf_prims_block_ = leaf_prims_index.second;
 
     // store root node
     tlas_root_node_ = bvh_nodes[0];
@@ -1657,8 +1830,7 @@ inline void Ray::NS::Scene::Rebuild_SWRT_TLAS_nolock() {
 // #define DUMP_SKY_ENV
 #ifdef DUMP_SKY_ENV
 extern "C" {
-int SaveEXR(const float *data, int width, int height, int components, const int save_as_fp16, const char *outfilename,
-            const char **err);
+int stbi_write_hdr(const char *filename, int w, int h, int comp, const float *data);
 }
 #endif
 
@@ -1766,8 +1938,16 @@ inline std::vector<Ray::color_rgba8_t> Ray::NS::Scene::CalcSkyEnvTexture(const a
 
     const float *f32_data = reinterpret_cast<const float *>(temp_readback_buf.Map());
 #ifdef DUMP_SKY_ENV
-    const char *err = nullptr;
-    SaveEXR(f32_data, res[0], res[1], 4, 0, "sky.exr", &err);
+    { // Drop the alpha channel and save the linear HDR environment map
+        std::vector<float> hdr_pixels(3 * res[0] * res[1]);
+        for (int i = 0; i < res[0] * res[1]; ++i) {
+            const Ref::fvec4 color(&f32_data[4 * i]);
+            hdr_pixels[3 * i + 0] = color.get<0>();
+            hdr_pixels[3 * i + 1] = color.get<1>();
+            hdr_pixels[3 * i + 2] = color.get<2>();
+        }
+        stbi_write_hdr("sky.hdr", res[0], res[1], 3, &hdr_pixels[0]);
+    }
 #endif
     for (int i = 0; i < res[0] * res[1]; ++i) {
         Ref::fvec4 color(&f32_data[4 * i]);
@@ -2048,57 +2228,73 @@ Ray::NS::Scene::PrepareEnvMapQTree_nolock(const std::function<void(int, int, Par
     int cur_res = env_map_qtree_.res;
     float total_lum = 0.0f;
 
-    { // initialize the first quadtree level
+    { // finest quadtree level: exact integral of the bilinearly-filtered env map over each
+      // cell (separable tent-overlap sums; sinθ Jacobian folded into the polar-axis weights)
         env_map_qtree_.mips.emplace_back(cur_res * cur_res / 4, 0.0f);
 
-        static const float FilterWeights[][5] = {{1 / 273.0f, 4 / 273.0f, 7 / 273.0f, 4 / 273.0f, 1 / 273.0f},    //
-                                                 {4 / 273.0f, 16 / 273.0f, 26 / 273.0f, 16 / 273.0f, 4 / 273.0f}, //
-                                                 {7 / 273.0f, 26 / 273.0f, 41 / 273.0f, 26 / 273.0f, 7 / 273.0f}, //
-                                                 {4 / 273.0f, 16 / 273.0f, 26 / 273.0f, 16 / 273.0f, 4 / 273.0f}, //
-                                                 {1 / 273.0f, 4 / 273.0f, 7 / 273.0f, 4 / 273.0f, 1 / 273.0f}};
-        static const float FilterSize = 0.5f;
+        const int tex_w = size.get<0>();
+        const int tex_h = size.get<1>();
+        assert(tex_w >= cur_res && tex_h >= cur_res);
 
-        parallel_for(0, cur_res / 2, [&](const int yy) {
-            for (int qy = 2 * yy; qy < 2 * yy + 2; ++qy) {
-                for (int qx = 0; qx < cur_res; ++qx) {
-                    for (int jj = -2; jj <= 2; ++jj) {
-                        for (int ii = -2; ii <= 2; ++ii) {
-                            const Ref::fvec2 q = {Ref::fract(1.0f + (float(qx) + 0.5f + ii * FilterSize) / cur_res),
-                                                  Ref::fract(1.0f + (float(qy) + 0.5f + jj * FilterSize) / cur_res)};
-                            fvec4 dir;
-                            CanonicalToDir(value_ptr(q), 0.0f, value_ptr(dir));
+        const float kappa = PI / float(tex_h); // texture-space polar coord t = θ*h/π
 
-                            const float theta = acosf(clamp(dir.get<1>(), -1.0f, 1.0f)) / PI;
-                            float phi = atan2f(dir.get<2>(), dir.get<0>());
-                            if (phi < 0) {
-                                phi += 2 * PI;
-                            }
-                            if (phi > 2 * PI) {
-                                phi -= 2 * PI;
-                            }
-
-                            const float u = Ref::fract(0.5f * phi / PI);
-
-                            const fvec2 uvs = fvec2{u, theta} * fvec2(size);
-                            const ivec2 iuvs = clamp(ivec2(uvs), ivec2(0), size - 1);
-
-                            const uint8_t *col_rgbe = &rgbe_data[4 * (iuvs.get<1>() * pitch + iuvs.get<0>())];
-                            fvec4 col_rgb;
-                            rgbe_to_rgb(col_rgbe, value_ptr(col_rgb));
-                            const float cur_lum = (col_rgb.get<0>() + col_rgb.get<1>() + col_rgb.get<2>());
-
-                            int index = 0;
-                            index |= (qx & 1) << 0;
-                            index |= (qy & 1) << 1;
-
-                            const int _qx = (qx / 2);
-                            const int _qy = (qy / 2);
-
-                            auto &qvec = env_map_qtree_.mips[0][_qy * cur_res / 2 + _qx];
-                            qvec.set(index, qvec[index] + cur_lum * FilterWeights[ii + 2][jj + 2]);
-                        }
-                    }
+        // Azimuth-axis weights per qy: ∫ tent_i(s) ds over [qy*w/res, (qy+1)*w/res],
+        // texel indices wrapped mod w - matches the sampler's REPEAT addressing.
+        // Note: CanonicalToDir carries φ as -sinθ·sinφ, so latlong u = fract(-p1) - the
+        // azimuth texel span of canonical cell qy is counted from the far edge (mirrored).
+        std::vector<std::vector<std::pair<int, float>>> acol(cur_res);
+        const float s_step = float(tex_w) / float(cur_res);
+        for (int qy = 0; qy < cur_res; ++qy) {
+            const float s1 = float(cur_res - qy - 1) * s_step;
+            const float s2 = s1 + s_step;
+            for (int i0 = int(std::floor(s1)) - 1; i0 <= int(std::ceil(s2)) + 1; ++i0) {
+                const float wgt = tent_overlap(s1, s2, float(i0));
+                if (wgt <= 0.0f) {
+                    continue;
                 }
+                const int i = i0 < 0 ? i0 + tex_w : (i0 >= tex_w ? i0 - tex_w : i0);
+                acol[qy].emplace_back(i, wgt);
+            }
+        }
+
+        parallel_for(0, cur_res, [&](const int qx) {
+            if (cur_res <= 1) { // degenerate env map (tiny/1x1): mips[0] is empty, nothing to write
+                return;
+            }
+
+            const float polar_lo = std::acos(clamp(2.0f * float(qx + 1) / float(cur_res) - 1.0f, -1.0f, 1.0f)) / kappa;
+            const float polar_hi = std::acos(clamp(2.0f * float(qx) / float(cur_res) - 1.0f, -1.0f, 1.0f)) / kappa;
+
+            // Mrow[x] = Σ_j lum[x, j]·∫_{polar_lo}^{polar_hi} tent_j(t)·sin(κt) dt, rows folded mod h
+            std::vector<float> Mrow(size_t(tex_w), 0.0f);
+            for (int j0 = int(std::floor(polar_lo)) - 1; j0 <= int(std::ceil(polar_hi)) + 1; ++j0) {
+                const float wgt = tent_sin_overlap(polar_lo, polar_hi, float(j0), kappa);
+                if (wgt <= 0.0f) {
+                    continue;
+                }
+                const int j = j0 < 0 ? j0 + tex_h : (j0 >= tex_h ? j0 - tex_h : j0);
+                const uint8_t *row = &rgbe_data[4 * size_t(j) * size_t(pitch)];
+                for (int x = 0; x < tex_w; ++x) {
+                    fvec4 c;
+                    rgbe_to_rgb(&row[4 * x], value_ptr(c));
+                    Mrow[x] += wgt * (c.get<0>() + c.get<1>() + c.get<2>());
+                }
+            }
+
+            // Cell weight = mean radiance over the cell (same units as the old filtered taps)
+            const float norm = PI * float(cur_res) * float(cur_res) / (2.0f * float(tex_w * tex_h));
+            for (int qy = 0; qy < cur_res; ++qy) {
+                float sum = 0.0f;
+                for (const auto &ic : acol[qy]) {
+                    sum += ic.second * Mrow[ic.first];
+                }
+
+                int index = 0;
+                index |= (qx & 1) << 0;
+                index |= (qy & 1) << 1;
+
+                auto &qvec = env_map_qtree_.mips[0][(qy / 2) * cur_res / 2 + (qx / 2)];
+                qvec.set(index, norm * sum);
             }
         });
 
@@ -2386,6 +2582,7 @@ inline void Ray::NS::Scene::RebuildLightTree_nolock() {
     li_indices_.Append(new_li_indices.data(), new_li_indices.size());
 
     light_cwnodes_.Clear();
+    light_leaf_prims_.Clear();
 
     if (primitives.empty()) {
         return;
@@ -2505,56 +2702,13 @@ inline void Ray::NS::Scene::RebuildLightTree_nolock() {
     }
 
     aligned_vector<light_cwbvh_node_t> temp_light_cwnodes;
-    [[maybe_unused]] const uint32_t root_node = FlattenLightBVH_r(temp_lnodes, 0, temp_light_cwnodes);
+    std::vector<uint32_t> temp_leaf_lights; // meta4 leaf payloads (light references)
+    [[maybe_unused]] const uint32_t root_node =
+        FlattenLightBVH_r(temp_lnodes, 0, temp_light_cwnodes, temp_leaf_lights, -1, 0, true /* pow2_quant */);
     assert(root_node == 0);
 
-    // Collapse leaf level (all leafs have only 1 light)
-    if ((temp_light_cwnodes[0].child[0] & LEAF_NODE_BIT) != 0) {
-        for (int j = 1; j < 8; ++j) {
-            temp_light_cwnodes[0].child[j] = 0x7fffffff;
-        }
-    }
-    std::vector<bool> should_remove(temp_light_cwnodes.size(), false);
-    for (uint32_t i = 0; i < temp_light_cwnodes.size(); ++i) {
-        if ((temp_light_cwnodes[i].child[0] & LEAF_NODE_BIT) == 0) {
-            for (int j = 0; j < 8; ++j) {
-                if (temp_light_cwnodes[i].child[j] == 0x7fffffff) {
-                    continue;
-                }
-                if ((temp_light_cwnodes[temp_light_cwnodes[i].child[j]].child[0] & LEAF_NODE_BIT) != 0) {
-                    assert(temp_light_cwnodes[temp_light_cwnodes[i].child[j]].child[1] == 1);
-                    should_remove[temp_light_cwnodes[i].child[j]] = true;
-                    temp_light_cwnodes[i].child[j] = temp_light_cwnodes[temp_light_cwnodes[i].child[j]].child[0];
-                }
-            }
-        }
-    }
-    std::vector<uint32_t> compacted_indices;
-    compacted_indices.reserve(should_remove.size());
-    uint32_t compacted_count = 0;
-    for (const bool b : should_remove) {
-        compacted_indices.push_back(compacted_count);
-        if (!b) {
-            ++compacted_count;
-        }
-    }
-    for (int i = 0; i < int(temp_light_cwnodes.size()); ++i) {
-        if (should_remove[i]) {
-            continue;
-        }
-        light_cwbvh_node_t &n = temp_light_cwnodes[i];
-        for (int j = 0; j < 8; ++j) {
-            if (n.child[j] == 0x7fffffff) {
-                continue;
-            }
-            if ((n.child[j] & LEAF_NODE_BIT) == 0) {
-                n.child[j] = compacted_indices[n.child[j] & PRIM_INDEX_BITS];
-            }
-        }
-        temp_light_cwnodes[compacted_indices[i]] = n;
-    }
-    temp_light_cwnodes.resize(compacted_count);
     light_cwnodes_.Append(temp_light_cwnodes.data(), temp_light_cwnodes.size());
+    light_leaf_prims_.Append(temp_leaf_lights.data(), temp_leaf_lights.size());
 }
 
 inline void Ray::NS::Scene::SetEnvironment(const environment_desc_t &env) {

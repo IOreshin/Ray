@@ -213,8 +213,6 @@ VkDescriptorSet Ray::Vk::DescrMultiPoolAlloc::Alloc(const DescrSizes &sizes, con
     const uint32_t tbuf_based_index = sizes.tbuf_count ? ((sizes.tbuf_count + pool_step_ - 1) / pool_step_ - 1) : 0;
     const uint32_t acc_based_index = sizes.acc_count ? ((sizes.acc_count + pool_step_ - 1) / pool_step_ - 1) : 0;
 
-    assert(sizes.sbuf_count <= 20);
-
     uint32_t pool_index = img_sampler_based_index * img_based_count_ * sampler_based_count_ * store_img_based_count_ *
                           ubuf_based_count_ * sbuf_based_count_ * tbuf_based_count_ * acc_based_count_;
     pool_index += img_based_index * sampler_based_count_ * store_img_based_count_ * ubuf_based_count_ *
@@ -226,6 +224,7 @@ VkDescriptorSet Ray::Vk::DescrMultiPoolAlloc::Alloc(const DescrSizes &sizes, con
     pool_index += sbuf_based_index * tbuf_based_count_ * acc_based_count_;
     pool_index += tbuf_based_index * acc_based_count_;
     pool_index += acc_based_index;
+    assert(pool_index < pools_.size()); // a kernel bound more descriptors than the Max* caps above
     return pools_[pool_index].Alloc(layout);
 }
 

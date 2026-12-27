@@ -36,7 +36,7 @@ force_inline fvec4 FetchLUT(const eViewTransform view_transform, const int ix, c
 } // namespace Ref
 } // namespace Ray
 
-Ray::Ref::fvec4 vectorcall Ray::Ref::TonemapFilmic(const eViewTransform view_transform, fvec4 color) {
+Ray::Ref::fvec4 vectorcall Ray::Ref::TonemapLUT(const eViewTransform view_transform, fvec4 color) {
     const fvec4 encoded = color / (color + 1.0f);
     const fvec4 uv = encoded * float(LUT_DIMS - 1);
     const ivec4 xyz = ivec4(uv);

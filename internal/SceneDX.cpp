@@ -74,16 +74,8 @@ bool Ray::Dx::Scene::InitPipelines() {
 
 void Ray::Dx::Scene::GenerateTextureMips_nolock() {}
 
-void Ray::Dx::Scene::PrepareBindlessTextures_nolock() {
+bool Ray::Dx::Scene::InitBindlessArray_nolock() {
     assert(bindless_textures_.capacity() <= ctx_->max_combined_image_samplers());
-
-    { // Init shared sampler
-        SamplingParams params;
-        params.filter = eFilter::Nearest;
-        params.wrap = eWrap::Repeat;
-
-        bindless_tex_data_.shared_sampler.Init(ctx_, params);
-    }
 
     const bool bres = bindless_tex_data_.srv_descr_pool.Init(ctx_->max_combined_image_samplers(), false);
     if (!bres) {
@@ -93,69 +85,71 @@ void Ray::Dx::Scene::PrepareBindlessTextures_nolock() {
     [[maybe_unused]] const uint32_t off = bindless_tex_data_.srv_descr_pool.Alloc(bindless_textures_.capacity()).first;
     assert(off == 0);
 
-    ID3D12Device *device = ctx_->device();
     ID3D12DescriptorHeap *srv_descr_heap = bindless_tex_data_.srv_descr_pool.heap();
-
-    const UINT CBV_SRV_UAV_INCR = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-
-    D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu_handle = srv_descr_heap->GetCPUDescriptorHandleForHeapStart();
-
-    bindless_tex_data_.tex_sizes = Buffer{"Texture sizes", ctx_, eBufType::Storage,
-                                          uint32_t(std::max(1u, bindless_textures_.capacity()) * sizeof(uint32_t))};
-    Buffer tex_sizes_stage = Buffer{"Texture sizes Stage", ctx_, eBufType::Upload,
-                                    uint32_t(std::max(1u, bindless_textures_.capacity()) * sizeof(uint32_t))};
-
-    uint32_t *p_tex_sizes = reinterpret_cast<uint32_t *>(tex_sizes_stage.Map());
-    memset(p_tex_sizes, 0, bindless_tex_data_.tex_sizes.size());
-
-    for (auto it = bindless_textures_.begin(); it != bindless_textures_.end(); ++it) {
-        const Image &tex = bindless_textures_[it.index()];
-
-        { // copy srv
-            D3D12_CPU_DESCRIPTOR_HANDLE src_handle = tex.handle().views_ref.heap->GetCPUDescriptorHandleForHeapStart();
-            src_handle.ptr += CBV_SRV_UAV_INCR * tex.handle().views_ref.offset;
-
-            D3D12_CPU_DESCRIPTOR_HANDLE dest_handle = srv_cpu_handle;
-            dest_handle.ptr += CBV_SRV_UAV_INCR * it.index();
-
-            device->CopyDescriptorsSimple(1, dest_handle, src_handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        }
-
-        p_tex_sizes[it.index()] = (uint32_t(tex.params.w) << 16) | tex.params.h;
-    }
-
-    tex_sizes_stage.Unmap();
 
     D3D12_CPU_DESCRIPTOR_HANDLE srv_gpu_handle = srv_descr_heap->GetCPUDescriptorHandleForHeapStart();
     bindless_tex_data_.srv_descr_table.type = eDescrType::CBV_SRV_UAV;
     bindless_tex_data_.srv_descr_table.cpu_heap = srv_descr_heap;
     bindless_tex_data_.srv_descr_table.cpu_ptr = srv_gpu_handle.ptr;
     bindless_tex_data_.srv_descr_table.count = int(bindless_textures_.capacity());
+    return true;
+}
 
-    CommandBuffer cmd_buf = BegSingleTimeCommands(ctx_->api(), ctx_->device(), ctx_->temp_command_pool());
+void Ray::Dx::Scene::SetBindlessTextureSlot_nolock(const uint32_t index, const Image &tex) {
+    ID3D12Device *device = ctx_->device();
+    const UINT CBV_SRV_UAV_INCR = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-    { // Transition resources
-        std::vector<TransitionInfo> img_transitions;
-        img_transitions.reserve(bindless_textures_.size());
+    D3D12_CPU_DESCRIPTOR_HANDLE src_handle = tex.handle().views_ref.heap->GetCPUDescriptorHandleForHeapStart();
+    src_handle.ptr += CBV_SRV_UAV_INCR * tex.handle().views_ref.offset;
 
-        for (const auto &tex : bindless_textures_) {
-            img_transitions.emplace_back(&tex, eResState::ShaderResource);
-        }
+    D3D12_CPU_DESCRIPTOR_HANDLE dest_handle =
+        bindless_tex_data_.srv_descr_table.cpu_heap->GetCPUDescriptorHandleForHeapStart();
+    dest_handle.ptr += CBV_SRV_UAV_INCR * index;
 
-        TransitionResourceStates(cmd_buf, AllStages, AllStages, img_transitions);
+    device->CopyDescriptorsSimple(1, dest_handle, src_handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+}
+
+void Ray::Dx::Scene::ClearBindlessTextureSlot_nolock(const uint32_t index) {
+    if (!bindless_tex_data_.srv_descr_table.cpu_heap) {
+        return;
     }
 
-    CopyBufferToBuffer(tex_sizes_stage, 0, bindless_tex_data_.tex_sizes, 0, bindless_tex_data_.tex_sizes.size(),
-                       cmd_buf);
+    ID3D12Device *device = ctx_->device();
+    const UINT CBV_SRV_UAV_INCR = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-    TransitionInfo trans(&bindless_tex_data_.tex_sizes, eResState::ShaderResource);
-    TransitionResourceStates(cmd_buf, AllStages, AllStages, {&trans, 1});
+    D3D12_CPU_DESCRIPTOR_HANDLE dest_handle =
+        bindless_tex_data_.srv_descr_table.cpu_heap->GetCPUDescriptorHandleForHeapStart();
+    dest_handle.ptr += CBV_SRV_UAV_INCR * index;
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC null_srv = {};
+    null_srv.Format = DXGI_FORMAT_R8_UNORM;
+    null_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    null_srv.Buffer.NumElements = 0;
+    null_srv.Buffer.StructureByteStride = 0;
+    null_srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+
+    device->CreateShaderResourceView(nullptr, &null_srv, dest_handle);
+}
+
+void Ray::Dx::Scene::TransitionBindlessTextures_nolock() {
+    CommandBuffer cmd_buf = BegSingleTimeCommands(ctx_->api(), ctx_->device(), ctx_->temp_command_pool());
+
+    std::vector<TransitionInfo> img_transitions;
+    img_transitions.reserve(bindless_textures_.size());
+
+    for (const auto &tex : bindless_textures_) {
+        img_transitions.emplace_back(&tex, eResState::ShaderResource);
+    }
+
+    TransitionResourceStates(cmd_buf, AllStages, AllStages, img_transitions);
 
     EndSingleTimeCommands(ctx_->api(), ctx_->device(), ctx_->graphics_queue(), cmd_buf, ctx_->temp_command_pool());
 }
 
 std::pair<uint32_t, uint32_t> Ray::Dx::Scene::Build_HWRT_BLAS_nolock(const uint32_t vert_index,
-                                                                     const uint32_t vert_count) {
+                                                                     const uint32_t vert_count,
+                                                                     const eBVHBuildQuality quality) {
     //
     // Gather geometries
     //
@@ -191,8 +185,10 @@ std::pair<uint32_t, uint32_t> Ray::Dx::Scene::Build_HWRT_BLAS_nolock(const uint3
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC as_desc = {};
     as_desc.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
     as_desc.Inputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
-    as_desc.Inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE |
-                           D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+    as_desc.Inputs.Flags =
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION |
+        (quality == eBVHBuildQuality::FastBuild ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD
+                                                : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE);
     as_desc.Inputs.NumDescs = UINT(geometries.size());
     as_desc.Inputs.pGeometryDescs = geometries.data();
 
@@ -318,10 +314,19 @@ void Ray::Dx::Scene::Rebuild_HWRT_TLAS_nolock() {
 
     std::vector<RTGeoInstance> geo_instances;
     std::vector<D3D12_RAYTRACING_INSTANCE_DESC> tlas_instances;
+    // The RT AS TLAS leaves tlas_root_ empty, but the ray-sort hash still needs the root bbox
+    float bmin[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, bmax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
 
     for (auto it = mesh_instances_.cbegin(); it != mesh_instances_.cend(); ++it) {
         const mesh_instance_t &instance = *it;
         const mesh_t &m = meshes_[instance.mesh_index];
+
+        float mi_min[3], mi_max[3];
+        TransformBoundingBox(m.bbox_min, m.bbox_max, instance.xform, mi_min, mi_max);
+        for (int i = 0; i < 3; ++i) {
+            bmin[i] = std::min(bmin[i], mi_min[i]);
+            bmax[i] = std::max(bmax[i], mi_max[i]);
+        }
 
         auto &blas = rt_mesh_blases_[m.node_index];
         blas.geo_index = uint32_t(geo_instances.size());
@@ -349,6 +354,11 @@ void Ray::Dx::Scene::Rebuild_HWRT_TLAS_nolock() {
             geo.material_index = 0; // grp.mat.index();
             geo.flags = 0;
         }
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        tlas_root_node_.bbox_min[i] = bmin[i] == FLT_MAX ? 0.0f : bmin[i];
+        tlas_root_node_.bbox_max[i] = bmax[i] == -FLT_MAX ? 0.0f : bmax[i];
     }
 
     if (geo_instances.empty()) {

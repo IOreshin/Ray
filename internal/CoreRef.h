@@ -31,8 +31,6 @@
 
 #pragma pop_macro("NS")
 
-#define USE_SAFE_MATH 1
-
 namespace Ray {
 namespace Cpu {
 class TexStorageBase;
@@ -63,12 +61,14 @@ struct ray_data_t {
     float ior[4];
     // ray cone params
     float cone_width, cone_spread;
+    // feature throughput
+    float fw[3];
     // 16-bit pixel coordinates of ray ((x << 16) | y)
     uint32_t xy;
     // four 7-bit ray depth counters
     uint32_t depth;
 };
-static_assert(sizeof(ray_data_t) == 72, "!");
+static_assert(sizeof(ray_data_t) == 84, "!");
 
 // Shadow ray structure
 struct shadow_ray_t {
@@ -121,7 +121,7 @@ struct derivatives_t {
 };
 
 struct light_sample_t {
-    fvec4 col, L, lp;
+    fvec4 col{0.0f}, L{0.0f}, lp{0.0f}; // dot(N, ls.L) runs even when sampling is skipped (emissive / no lights)
     float area = 0, dist_mul = 1, pdf = 0;
     uint32_t cast_shadow : 1;
     uint32_t from_env : 1;
@@ -158,37 +158,7 @@ force_inline float construct_float(uint32_t m) {
 
 force_inline float fract(const float v) { return v - floorf(v); }
 
-force_inline float safe_sqrt(float val) {
-#if USE_SAFE_MATH
-    return sqrtf(fmaxf(val, 0.0f));
-#else
-    return sqrtf(val);
-#endif
-}
-
-force_inline float safe_div(const float a, const float b) {
-#if USE_SAFE_MATH
-    return b != 0.0f ? (a / b) : FLT_MAX;
-#else
-    return (a / b)
-#endif
-}
-
-force_inline float safe_div_pos(const float a, const float b) {
-#if USE_SAFE_MATH
-    return a / fmaxf(b, FLT_EPS);
-#else
-    return (a / b)
-#endif
-}
-
-force_inline float safe_div_neg(const float a, const float b) {
-#if USE_SAFE_MATH
-    return a / fminf(b, -FLT_EPS);
-#else
-    return (a / b)
-#endif
-}
+force_inline float safe_sqrt(float val) { return sqrtf(fmaxf(val, 0.0f)); }
 
 force_inline void safe_invert(const float v[3], float out_v[3]) {
     for (int i = 0; i < 3; ++i) {
@@ -197,12 +167,8 @@ force_inline void safe_invert(const float v[3], float out_v[3]) {
 }
 
 force_inline fvec4 safe_normalize(const fvec4 &a) {
-#if USE_SAFE_MATH
     const float l = length(a);
     return l > 0.0f ? (a / l) : a;
-#else
-    return normalize(a);
-#endif
 }
 
 force_inline fvec4 srgb_to_linear(const fvec4 &col) {
@@ -293,6 +259,7 @@ force_inline float clamp(const float val, const float min, const float max) {
 force_inline float saturate(const float val) { return clamp(val, 0.0f, 1.0f); }
 
 force_inline float sqr(const float x) { return x * x; }
+force_inline fvec4 sqr(const fvec4 &x) { return x * x; }
 
 force_inline fvec4 world_from_tangent(const fvec4 &T, const fvec4 &B, const fvec4 &N, const fvec4 &V) {
     return V.get<0>() * T + V.get<1>() * B + V.get<2>() * N;
@@ -306,12 +273,27 @@ float portable_cos(float a);
 float portable_sin(float a);
 fvec2 portable_sincos(float a);
 
-fvec2 get_scrambled_2d_rand(const uint32_t dim, const uint32_t seed, const int sample, const uint32_t rand_seq[]);
+float portable_asinf(float x);
+float portable_acosf(float x);
+float portable_atan2f(float y, float x); // arbitrary y (odd in y); (0,0) -> 0
+
+fvec2 get_scrambled_2d_rand(uint32_t dim, uint32_t seed, int sample, const uint32_t rand_seq[]);
+
+// Concentric square->disk map: the return value is the disk radius (its square is the uniform radial CDF)
+// and out_dir the disk point's unit direction, so callers apply their own radial CDF with no division.
+float concentric_disk(const fvec2 &u, fvec2 &out_dir);
 
 float SampleSphericalRectangle(const fvec4 &P, const fvec4 &light_pos, const fvec4 &axis_u, const fvec4 &axis_v,
                                fvec2 Xi, fvec4 *out_p);
-float SampleSphericalTriangle(const fvec4 &P, const fvec4 &p1, const fvec4 &p2, const fvec4 &p3, const fvec2 Xi,
+float SampleSphericalTriangle(const fvec4 &P, const fvec4 &p1, const fvec4 &p2, const fvec4 &p3, fvec2 Xi,
                               fvec4 *out_dir);
+
+// Spread-footprint sampling-domain clamp: shrink rect/disk to the hard-cone footprint circle around P
+// (out = clamped shape/area). Every light_pdf site MUST apply the identical clamp or MIS is biased.
+// false/0 = footprint misses the shape: contribution is exactly zero at P, caller keeps pdf = 0.
+bool spread_clamp_rect(const fvec4 &P, float tan_half_spread, fvec4 &pos, fvec4 &u, fvec4 &v, float &area);
+// Disk modes: 0 miss, 1 keep whole disk, 2 footprint circle, 3 sub-rect covering the lens (uniform sample)
+int spread_clamp_disk(const fvec4 &P, float tan_half_spread, fvec4 &pos, fvec4 &u, fvec4 &v, float &area);
 
 // Generation of rays
 void GeneratePrimaryRays(const camera_t &cam, const rect_t &r, int w, int h, const uint32_t rand_seq[],
@@ -323,12 +305,16 @@ void SampleMeshInTextureSpace(int iteration, int obj_index, int uv_layer, const 
                               const uint32_t rand_seq[], aligned_vector<ray_data_t> &out_rays,
                               aligned_vector<hit_data_t> &out_inters);
 
-// Sorting of rays
-int SortRays_CPU(Span<ray_data_t> rays, const float root_min[3], const float cell_size[3], uint32_t *hash_values,
-                 uint32_t *scan_values, ray_chunk_t *chunks, ray_chunk_t *chunks_temp);
-int SortRays_GPU(Span<ray_data_t> rays, const float root_min[3], const float cell_size[3], uint32_t *hash_values,
-                 int *head_flags, uint32_t *scan_values, ray_chunk_t *chunks, ray_chunk_t *chunks_temp,
-                 uint32_t *skeleton);
+// Applies the index map: out_rays[i] = rays[perm[i]] (SIMD: lane l of out packet i is rays[perm[i*S+l]])
+int GatherRays(Span<const ray_data_t> rays, const uint32_t perm[], Span<ray_data_t> out_rays);
+// The hit twin of GatherRays: same lane-granular fetch order, so rays and hits stay paired by slot
+int GatherHits(Span<const hit_data_t> inters, const uint32_t perm[], Span<hit_data_t> out_inters);
+// Sorting of rays: produces the index map scan_values[dest] = source index, rays are never reordered in place
+int SortRays_CPU(Span<const ray_data_t> rays, const float root_min[3], const float cell_size[3], uint32_t hash_values[],
+                 uint32_t scan_values[], ray_chunk_t chunks[], ray_chunk_t chunks_temp[]);
+int SortRays_GPU(Span<const ray_data_t> rays, const float root_min[3], const float cell_size[3], uint32_t hash_values[],
+                 int head_flags[], uint32_t scan_values[], ray_chunk_t chunks[], ray_chunk_t chunks_temp[],
+                 uint32_t skeleton[]);
 
 // Intersect primitives
 bool IntersectTris_ClosestHit(const float ro[3], const float rd[3], const tri_accel_t *tris, int tri_start, int tri_end,
@@ -355,6 +341,10 @@ bool Traverse_TLAS_WithStack_ClosestHit(const float ro[3], const float rd[3], ui
                                         const wbvh_node_t *oct_nodes, uint32_t root_index,
                                         const mesh_instance_t *mesh_instances, const mtri_accel_t *mtris,
                                         const uint32_t *tri_indices, hit_data_t &inter);
+bool Traverse_TLAS_WithStack_ClosestHit(const float ro[3], const float rd[3], uint32_t ray_flags,
+                                        const cwbvh_node_t *oct_nodes, uint32_t root_index, const uint32_t *leaf_prims,
+                                        const mesh_instance_t *mesh_instances, const mtri_accel_t *mtris,
+                                        const uint32_t *tri_indices, hit_data_t &inter);
 // returns whether hit was solid
 bool Traverse_TLAS_WithStack_AnyHit(const float ro[3], const float rd[3], int ray_type, const bvh_node_t *nodes,
                                     uint32_t root_index, const mesh_instance_t *mesh_instances, const tri_accel_t *tris,
@@ -366,6 +356,10 @@ bool Traverse_TLAS_WithStack_AnyHit(const float ro[3], const float rd[3], int ra
                                     uint32_t root_index, const mesh_instance_t *mesh_instances,
                                     const mtri_accel_t *mtris, const tri_mat_data_t *materials,
                                     const uint32_t *tri_indices, hit_data_t &inter);
+bool Traverse_TLAS_WithStack_AnyHit(const float ro[3], const float rd[3], int ray_type, const cwbvh_node_t *nodes,
+                                    uint32_t root_index, const uint32_t *leaf_prims,
+                                    const mesh_instance_t *mesh_instances, const mtri_accel_t *mtris,
+                                    const tri_mat_data_t *materials, const uint32_t *tri_indices, hit_data_t &inter);
 // traditional bvh traversal with stack for inner nodes
 bool Traverse_BLAS_WithStack_ClosestHit(const float ro[3], const float rd[3], const float inv_d[3],
                                         const bvh_node_t *nodes, uint32_t root_index, const tri_accel_t *tris,
@@ -375,6 +369,9 @@ bool Traverse_BLAS_WithStack_ClosestHit(const float ro[3], const float rd[3], co
                                         int obj_index, hit_data_t &inter);
 bool Traverse_BLAS_WithStack_ClosestHit(const float ro[3], const float rd[3], const float inv_d[3],
                                         const wbvh_node_t *nodes, uint32_t root_index, const mtri_accel_t *mtris,
+                                        int obj_index, hit_data_t &inter);
+bool Traverse_BLAS_WithStack_ClosestHit(const float ro[3], const float rd[3], const float inv_d[3],
+                                        const cwbvh_node_t *nodes, uint32_t root_index, const mtri_accel_t *mtris,
                                         int obj_index, hit_data_t &inter);
 // returns whether hit was solid
 bool Traverse_BLAS_WithStack_AnyHit(const float ro[3], const float rd[3], const float inv_d[3], const bvh_node_t *nodes,
@@ -386,6 +383,10 @@ bool Traverse_BLAS_WithStack_AnyHit(const float ro[3], const float rd[3], const 
                                     hit_data_t &inter);
 bool Traverse_BLAS_WithStack_AnyHit(const float ro[3], const float rd[3], const float inv_d[3],
                                     const wbvh_node_t *nodes, uint32_t root_index, const mtri_accel_t *mtris,
+                                    const tri_mat_data_t *materials, const uint32_t *tri_indices, int obj_index,
+                                    hit_data_t &inter);
+bool Traverse_BLAS_WithStack_AnyHit(const float ro[3], const float rd[3], const float inv_d[3],
+                                    const cwbvh_node_t *nodes, uint32_t root_index, const mtri_accel_t *mtris,
                                     const tri_mat_data_t *materials, const uint32_t *tri_indices, int obj_index,
                                     hit_data_t &inter);
 
@@ -416,9 +417,9 @@ force_inline float fast_log2(float val) {
     return (log_2);
 }
 
-float get_texture_lod(const Cpu::TexStorageBase *const textures[], const uint32_t index, const fvec2 &duv_dx,
+float get_texture_lod(const Cpu::TexStorageBase *const textures[], uint32_t index, const fvec2 &duv_dx,
                       const fvec2 &duv_dy);
-float get_texture_lod(const Cpu::TexStorageBase *const textures[], const uint32_t index, const float lambda);
+float get_texture_lod(const Cpu::TexStorageBase *const textures[], uint32_t index, float lambda);
 
 force_inline float power_heuristic(const float a, const float b) {
     const float t = a * a;
@@ -482,25 +483,30 @@ fvec4 IntersectScene(const shadow_ray_t &r, int max_transp_depth, const scene_da
                      const Cpu::TexStorageBase *const textures[]);
 
 // Pick point on any light source for evaluation
-void SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B, const fvec4 &N, const scene_data_t &sc,
-                       const Cpu::TexStorageBase *const textures[], float rand_pick_light, fvec2 rand_light_uv,
-                       fvec2 rand_tex_uv, light_sample_t &ls);
+void SampleLightSource(const fvec4 &P, const fvec4 &T, const fvec4 &B, const fvec4 &N, uint32_t n_oct,
+                       const scene_data_t &sc, const Cpu::TexStorageBase *const textures[], float rand_pick_light,
+                       fvec2 rand_light_uv, fvec2 rand_tex_uv, light_sample_t &ls);
+
+// Origin normal packing for the light-tree behind-surface cull: bit16 validity + oct8 pair; 0 = cull disabled
+uint32_t encode_n_oct(const fvec4 &N);
+fvec4 decode_n_oct(uint32_t n_oct);
 
 // Account for visible lights contribution
 void IntersectAreaLights(Span<const ray_data_t> rays, Span<const light_t> lights, Span<const light_cwbvh_node_t> nodes,
-                         Span<hit_data_t> inout_inters);
+                         Span<const uint32_t> leaf_lights, Span<hit_data_t> inout_inters);
 void IntersectAreaLights(Span<const ray_data_t> rays, Span<const light_t> lights, Span<const light_wbvh_node_t> nodes,
                          Span<hit_data_t> inout_inters);
 void IntersectAreaLights(Span<const ray_data_t> rays, Span<const light_t> lights, Span<const light_bvh_node_t> nodes,
                          Span<hit_data_t> inout_inters);
 float IntersectAreaLights(const shadow_ray_t &ray, Span<const light_t> lights, Span<const light_wbvh_node_t> nodes);
-float IntersectAreaLights(const shadow_ray_t &ray, Span<const light_t> lights, Span<const light_cwbvh_node_t> nodes);
+float IntersectAreaLights(const shadow_ray_t &ray, Span<const light_t> lights, Span<const light_cwbvh_node_t> nodes,
+                          Span<const uint32_t> leaf_lights);
 float EvalTriLightFactor(const fvec4 &P, const fvec4 &ro, uint32_t tri_index, Span<const light_t> lights,
                          Span<const light_bvh_node_t> nodes);
 float EvalTriLightFactor(const fvec4 &P, const fvec4 &ro, uint32_t tri_index, Span<const light_t> lights,
                          Span<const light_wbvh_node_t> nodes);
-float EvalTriLightFactor(const fvec4 &P, const fvec4 &ro, uint32_t tri_index, Span<const light_t> lights,
-                         Span<const light_cwbvh_node_t> nodes);
+float EvalTriLightFactor(const fvec4 &P, uint32_t tri_index, Span<const light_t> lights,
+                         Span<const light_cwbvh_node_t> nodes, Span<const uint32_t> leaf_lights);
 
 float Evaluate_EnvQTree(float y_rotation, const fvec4 *const *qtree_mips, int qtree_levels, const fvec4 &L);
 fvec4 Sample_EnvQTree(float y_rotation, const fvec4 *const *qtree_mips, int qtree_levels, float rand, float rx,
@@ -523,5 +529,3 @@ fvec4 Evaluate_LightColor(const ray_data_t &ray, const hit_data_t &inter, const 
 
 } // namespace Ref
 } // namespace Ray
-
-#undef USE_SAFE_MATH

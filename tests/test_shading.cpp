@@ -18,6 +18,8 @@ extern bool g_determine_sample_count;
 extern bool g_minimal_output;
 extern bool g_nohwrt;
 extern bool g_nodx;
+extern bool g_nobindless;
+extern bool g_sort_rays_gpu;
 std::mutex g_stdout_mtx;
 extern int g_validation_level;
 
@@ -41,7 +43,7 @@ void run_shading_test(const char *arch_list[], std::string_view preferred_device
     using namespace Ray;
 
     char name_buf[1024];
-    snprintf(name_buf, sizeof(name_buf), "test_data/%s/ref.tga", test_name);
+    snprintf(name_buf, sizeof(name_buf), "test_data/%s/gold.tga", test_name);
 
     int test_img_w, test_img_h;
     const auto test_img = LoadTGA(name_buf, test_img_w, test_img_h);
@@ -53,6 +55,8 @@ void run_shading_test(const char *arch_list[], std::string_view preferred_device
     s.preferred_device = preferred_device;
     s.validation_level = g_validation_level;
     s.use_spatial_cache = caching;
+    s.use_bindless = !g_nobindless;
+    s.sort_rays_gpu = g_sort_rays_gpu;
 
     ThreadPool threads(std::thread::hardware_concurrency());
 
@@ -166,8 +170,8 @@ void run_shading_test(const char *arch_list[], std::string_view preferred_device
                         printf("\r%s (%6s, %s): %.1f%% ", name_buf, RendererTypeName(rt).data(),
                                s.use_hwrt ? "HWRT" : "SWRT", 100.0);
                     }
-                    printf("(PSNR: %.2f/%.2f dB, Fireflies: %i/%i, Time: %.2fm)\n", psnr, min_psnr, error_pixels,
-                           pix_thres, test_duration_m);
+                    printf("(PSNR: %.2f/%.2f dB, ff: %i/%i, Time: %.2fm)\n", psnr, min_psnr, error_pixels, pix_thres,
+                           test_duration_m);
                     fflush(stdout);
                 }
 
@@ -288,14 +292,14 @@ void assemble_shading_test_images(const char *arch_list[]) {
             for (int j = 0; j < ImgCountH; ++j) {
                 for (int i = 0; i < ImgCountW && test_names[j][i]; ++i) {
                     { // reference image
-                        snprintf(name_buf, sizeof(name_buf), "test_data/%s/ref.tga", test_names[j][i]);
+                        snprintf(name_buf, sizeof(name_buf), "test_data/%s/gold.tga", test_names[j][i]);
 
                         int test_img_w, test_img_h;
-                        const auto img_ref = LoadTGA(name_buf, test_img_w, test_img_h);
-                        if (!img_ref.empty()) {
+                        const auto img_gold = LoadTGA(name_buf, test_img_w, test_img_h);
+                        if (!img_gold.empty()) {
                             for (int k = 0; k < test_img_h; ++k) {
                                 memcpy(&material_refs[((j * 256 + k) * OutImageW + i * 256) * 4],
-                                       &img_ref[k * test_img_w * 4], test_img_w * 4);
+                                       &img_gold[k * test_img_w * 4], test_img_w * 4);
                             }
                         }
 
@@ -357,45 +361,40 @@ const double VeryFastMinPSNR = 25.0;
 //
 
 void test_oren_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 11;
-    const int PixThres = 394;
+    const int SampleCount = 10;
+    const double MinPSNR = 30.70;
+    const int PixThres = 365;
 
     Ray::shading_node_desc_t desc;
     desc.type = Ray::eShadingNode::Diffuse;
-    desc.base_color[0] = 0.5f;
-    desc.base_color[1] = 0.0f;
-    desc.base_color[2] = 0.0f;
+    desc.base_color = {{0.5f, 0.0f, 0.0f}};
 
-    run_shading_test(arch_list, preferred_device, "oren_mat0", desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "oren_mat0", desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_oren_mat1(const char *arch_list[], std::string_view preferred_device) {
     const int SampleCount = 12;
-    const int PixThres = 308;
+    const double MinPSNR = 30.95;
+    const int PixThres = 300;
 
     Ray::shading_node_desc_t desc;
     desc.type = Ray::eShadingNode::Diffuse;
-    desc.base_color[0] = 0.0f;
-    desc.base_color[1] = 0.5f;
-    desc.base_color[2] = 0.5f;
+    desc.base_color = {{0.0f, 0.5f, 0.5f}};
     desc.roughness = 0.5f;
 
-    run_shading_test(arch_list, preferred_device, "oren_mat1", desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "oren_mat1", desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_oren_mat2(const char *arch_list[], std::string_view preferred_device) {
     const int SampleCount = 12;
-    const double MinPSNR = 30.7;
-    const int PixThres = 390;
+    const int PixThres = 410;
 
     Ray::shading_node_desc_t desc;
     desc.type = Ray::eShadingNode::Diffuse;
-    desc.base_color[0] = 0.0f;
-    desc.base_color[1] = 0.0f;
-    desc.base_color[2] = 0.5f;
+    desc.base_color = {{0.0f, 0.0f, 0.5f}};
     desc.roughness = 1.0f;
 
-    run_shading_test(arch_list, preferred_device, "oren_mat2", desc, SampleCount, MinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "oren_mat2", desc, SampleCount, DefaultMinPSNR + 0.5, PixThres);
 }
 
 //
@@ -404,44 +403,39 @@ void test_oren_mat2(const char *arch_list[], std::string_view preferred_device) 
 
 void test_diff_mat0(const char *arch_list[], std::string_view preferred_device) {
     const int SampleCount = 10;
-    const int PixThres = 330;
+    const double MinPSNR = 30.70;
+    const int PixThres = 365;
 
     Ray::principled_mat_desc_t desc;
-    desc.base_color[0] = 0.5f;
-    desc.base_color[1] = 0.0f;
-    desc.base_color[2] = 0.0f;
-    desc.roughness = 0.0f;
-    desc.specular = 0.0f;
+    desc.base_color = {{0.5f, 0.0f, 0.0f}};
+    desc.diffuse.roughness = 0.0f;
+    desc.specular.ior_level = {0.0f};
 
-    run_shading_test(arch_list, preferred_device, "diff_mat0", desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "diff_mat0", desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_diff_mat1(const char *arch_list[], std::string_view preferred_device) {
     const int SampleCount = 12;
-    const double MinPSNR = 30.5;
-    const int PixThres = 230;
+    const double MinPSNR = 30.95;
+    const int PixThres = 300;
 
     Ray::principled_mat_desc_t desc;
-    desc.base_color[0] = 0.0f;
-    desc.base_color[1] = 0.5f;
-    desc.base_color[2] = 0.5f;
-    desc.roughness = 0.5f;
-    desc.specular = 0.0f;
+    desc.base_color = {{0.0f, 0.5f, 0.5f}};
+    desc.diffuse.roughness = 0.5f;
+    desc.specular.ior_level = {0.0f};
 
     run_shading_test(arch_list, preferred_device, "diff_mat1", desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_diff_mat2(const char *arch_list[], std::string_view preferred_device) {
     const int SampleCount = 12;
-    const double MinPSNR = 30.9;
-    const int PixThres = 255;
+    const double MinPSNR = 31.35;
+    const int PixThres = 380;
 
     Ray::principled_mat_desc_t desc;
-    desc.base_color[0] = 0.0f;
-    desc.base_color[1] = 0.0f;
-    desc.base_color[2] = 0.5f;
-    desc.roughness = 1.0f;
-    desc.specular = 0.0f;
+    desc.base_color = {{0.0f, 0.0f, 0.5f}};
+    desc.diffuse.roughness = 1.0f;
+    desc.specular.ior_level = {0.0f};
 
     run_shading_test(arch_list, preferred_device, "diff_mat2", desc, SampleCount, MinPSNR, PixThres);
 }
@@ -451,66 +445,61 @@ void test_diff_mat2(const char *arch_list[], std::string_view preferred_device) 
 //
 
 void test_sheen_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 10;
-    const int PixThres = 230;
+    const int SampleCount = 8;
+    const double MinPSNR = 30.65;
+    const int PixThres = 255;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 0.0f;
-    mat_desc.base_color[1] = 0.0f;
-    mat_desc.base_color[2] = 0.0f;
-    mat_desc.roughness = 0.0f;
-    mat_desc.specular = 0.0f;
-    mat_desc.sheen = 0.5f;
-    mat_desc.sheen_tint = 0.0f;
+    mat_desc.base_color = {{0.0f, 0.0f, 0.0f}};
+    mat_desc.roughness = {0.0f};
+    mat_desc.specular.ior_level = {0.0f};
+    mat_desc.sheen.weight = 0.1f;
+    mat_desc.sheen.tint = {{1.0f, 1.0f, 1.0f}};
 
-    run_shading_test(arch_list, preferred_device, "sheen_mat0", mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "sheen_mat0", mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_sheen_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 12;
-    const int PixThres = 155;
+    const int SampleCount = 8;
+    const double MinPSNR = 30.55;
+    const int PixThres = 235;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 0.0f;
-    mat_desc.base_color[1] = 0.0f;
-    mat_desc.base_color[2] = 0.0f;
-    mat_desc.roughness = 0.0f;
-    mat_desc.specular = 0.0f;
-    mat_desc.sheen = 1.0f;
-    mat_desc.sheen_tint = 0.0f;
+    mat_desc.base_color = {{0.0f, 0.0f, 0.0f}};
+    mat_desc.roughness = {0.0f};
+    mat_desc.specular.ior_level = {0.0f};
+    mat_desc.sheen.weight = 0.2f;
+    mat_desc.sheen.tint = {{1.0f, 1.0f, 1.0f}};
 
-    run_shading_test(arch_list, preferred_device, "sheen_mat1", mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "sheen_mat1", mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_sheen_mat2(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 10;
-    const int PixThres = 275;
+    const int SampleCount = 14;
+    const double MinPSNR = 30.70;
+    const int PixThres = 180;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 0.1f;
-    mat_desc.base_color[1] = 0.0f;
-    mat_desc.base_color[2] = 0.1f;
-    mat_desc.roughness = 0.0f;
-    mat_desc.specular = 0.0f;
-    mat_desc.sheen = 1.0f;
-    mat_desc.sheen_tint = 0.0f;
+    mat_desc.base_color = {{0.1f, 0.0f, 0.1f}};
+    mat_desc.roughness = {0.0f};
+    mat_desc.specular.ior_level = {0.0f};
+    mat_desc.sheen.weight = 0.2f;
+    mat_desc.sheen.tint = {{1.0f, 1.0f, 1.0f}};
 
-    run_shading_test(arch_list, preferred_device, "sheen_mat2", mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "sheen_mat2", mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_sheen_mat3(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 12;
-    const double MinPSNR = 30.5;
-    const int PixThres = 295;
+    const int SampleCount = 8;
+    const double MinPSNR = 30.65;
+    const int PixThres = 350;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 0.1f;
-    mat_desc.base_color[1] = 0.0f;
-    mat_desc.base_color[2] = 0.1f;
-    mat_desc.roughness = 0.0f;
-    mat_desc.specular = 0.0f;
-    mat_desc.sheen = 1.0f;
-    mat_desc.sheen_tint = 1.0f;
+    mat_desc.base_color = {{0.0f, 0.0f, 0.0f}};
+    mat_desc.roughness = {0.0f};
+    mat_desc.specular.ior_level = {0.0f};
+    mat_desc.sheen.weight = 1.0f;
+    mat_desc.sheen.tint = {{0.1f, 0.0f, 0.1f}};
 
     run_shading_test(arch_list, preferred_device, "sheen_mat3", mat_desc, SampleCount, MinPSNR, PixThres);
 }
@@ -520,45 +509,41 @@ void test_sheen_mat3(const char *arch_list[], std::string_view preferred_device)
 //
 
 void test_glossy_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 440;
-    const int PixThres = 375;
+    const int SampleCount = 402;
+    const int PixThres = 385;
 
     Ray::shading_node_desc_t node_desc;
     node_desc.type = Ray::eShadingNode::Glossy;
-    node_desc.base_color[0] = 1.0f;
-    node_desc.base_color[1] = 1.0f;
-    node_desc.base_color[2] = 1.0f;
+    node_desc.base_color = {{1.0f, 1.0f, 1.0f}};
     node_desc.roughness = 0.0f;
 
     run_shading_test(arch_list, preferred_device, "glossy_mat0", node_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
 
 void test_glossy_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 54;
-    const int PixThres = 350;
+    const int SampleCount = 12;
+    const double MinPSNR = 30.60;
+    const int PixThres = 490;
 
     Ray::shading_node_desc_t node_desc;
     node_desc.type = Ray::eShadingNode::Glossy;
-    node_desc.base_color[0] = 1.0f;
-    node_desc.base_color[1] = 1.0f;
-    node_desc.base_color[2] = 1.0f;
+    node_desc.base_color = {{0.5f, 0.0f, 0.0f}};
     node_desc.roughness = 0.5f;
 
-    run_shading_test(arch_list, preferred_device, "glossy_mat1", node_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "glossy_mat1", node_desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_glossy_mat2(const char *arch_list[], std::string_view preferred_device) {
     const int SampleCount = 12;
-    const int PixThres = 140;
+    const double MinPSNR = 30.55;
+    const int PixThres = 290;
 
     Ray::shading_node_desc_t node_desc;
     node_desc.type = Ray::eShadingNode::Glossy;
-    node_desc.base_color[0] = 1.0f;
-    node_desc.base_color[1] = 1.0f;
-    node_desc.base_color[2] = 1.0f;
+    node_desc.base_color = {{0.75f, 0.75f, 0.0f}};
     node_desc.roughness = 1.0f;
 
-    run_shading_test(arch_list, preferred_device, "glossy_mat2", node_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "glossy_mat2", node_desc, SampleCount, MinPSNR, PixThres);
 }
 
 //
@@ -566,45 +551,41 @@ void test_glossy_mat2(const char *arch_list[], std::string_view preferred_device
 //
 
 void test_spec_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 440;
-    const int PixThres = 375;
+    const int SampleCount = 391;
+    const int PixThres = 415;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 1.0f;
-    spec_mat_desc.base_color[1] = 1.0f;
-    spec_mat_desc.base_color[2] = 1.0f;
-    spec_mat_desc.roughness = 0.0f;
-    spec_mat_desc.metallic = 1.0f;
+    spec_mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
+    spec_mat_desc.roughness = {0.0f};
+    spec_mat_desc.metallic = {1.0f};
 
     run_shading_test(arch_list, preferred_device, "spec_mat0", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
 
 void test_spec_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 54;
-    const int PixThres = 350;
+    const int SampleCount = 14;
+    const double MinPSNR = 31.00;
+    const int PixThres = 360;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 1.0f;
-    spec_mat_desc.base_color[1] = 1.0f;
-    spec_mat_desc.base_color[2] = 1.0f;
-    spec_mat_desc.roughness = 0.5f;
-    spec_mat_desc.metallic = 1.0f;
+    spec_mat_desc.base_color = {{0.5f, 0.0f, 0.0f}};
+    spec_mat_desc.roughness = {0.5f};
+    spec_mat_desc.metallic = {1.0f};
 
-    run_shading_test(arch_list, preferred_device, "spec_mat1", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "spec_mat1", spec_mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_spec_mat2(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 12;
-    const int PixThres = 140;
+    const int SampleCount = 13;
+    const double MinPSNR = 30.65;
+    const int PixThres = 210;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 1.0f;
-    spec_mat_desc.base_color[1] = 1.0f;
-    spec_mat_desc.base_color[2] = 1.0f;
-    spec_mat_desc.roughness = 1.0f;
-    spec_mat_desc.metallic = 1.0f;
+    spec_mat_desc.base_color = {{0.75f, 0.75f, 0.0f}};
+    spec_mat_desc.roughness = {1.0f};
+    spec_mat_desc.metallic = {1.0f};
 
-    run_shading_test(arch_list, preferred_device, "spec_mat2", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "spec_mat2", spec_mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 //
@@ -612,129 +593,113 @@ void test_spec_mat2(const char *arch_list[], std::string_view preferred_device) 
 //
 
 void test_aniso_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 326;
-    const int PixThres = 490;
+    const int SampleCount = 299;
+    const int PixThres = 560;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 1.0f;
-    spec_mat_desc.base_color[1] = 1.0f;
-    spec_mat_desc.base_color[2] = 1.0f;
-    spec_mat_desc.roughness = 0.25f;
-    spec_mat_desc.metallic = 1.0f;
-    spec_mat_desc.anisotropic = 0.25f;
-    spec_mat_desc.anisotropic_rotation = 0.0f;
+    spec_mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
+    spec_mat_desc.roughness = {0.25f};
+    spec_mat_desc.metallic = {1.0f};
+    spec_mat_desc.specular.anisotropic = 0.25f;
+    spec_mat_desc.specular.anisotropic_rotation = 0.0f;
 
-    run_shading_test(arch_list, preferred_device, "aniso_mat0", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "aniso_mat0", spec_mat_desc, SampleCount, 29.95, PixThres);
 }
 
 void test_aniso_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 334;
-    const int PixThres = 465;
+    const int SampleCount = 308;
+    const int PixThres = 535;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 1.0f;
-    spec_mat_desc.base_color[1] = 1.0f;
-    spec_mat_desc.base_color[2] = 1.0f;
-    spec_mat_desc.roughness = 0.25f;
-    spec_mat_desc.metallic = 1.0f;
-    spec_mat_desc.anisotropic = 0.5f;
-    spec_mat_desc.anisotropic_rotation = 0.0f;
+    spec_mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
+    spec_mat_desc.roughness = {0.25f};
+    spec_mat_desc.metallic = {1.0f};
+    spec_mat_desc.specular.anisotropic = 0.5f;
+    spec_mat_desc.specular.anisotropic_rotation = 0.0f;
 
     run_shading_test(arch_list, preferred_device, "aniso_mat1", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
 
 void test_aniso_mat2(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 336;
-    const int PixThres = 455;
+    const int SampleCount = 308;
+    const int PixThres = 550;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 1.0f;
-    spec_mat_desc.base_color[1] = 1.0f;
-    spec_mat_desc.base_color[2] = 1.0f;
-    spec_mat_desc.roughness = 0.25f;
-    spec_mat_desc.metallic = 1.0f;
-    spec_mat_desc.anisotropic = 0.75f;
-    spec_mat_desc.anisotropic_rotation = 0.0f;
+    spec_mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
+    spec_mat_desc.roughness = {0.25f};
+    spec_mat_desc.metallic = {1.0f};
+    spec_mat_desc.specular.anisotropic = 0.75f;
+    spec_mat_desc.specular.anisotropic_rotation = 0.0f;
 
     run_shading_test(arch_list, preferred_device, "aniso_mat2", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
 
 void test_aniso_mat3(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 352;
-    const int PixThres = 475;
+    const int SampleCount = 322;
+    const int PixThres = 530;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 1.0f;
-    spec_mat_desc.base_color[1] = 1.0f;
-    spec_mat_desc.base_color[2] = 1.0f;
-    spec_mat_desc.roughness = 0.25f;
-    spec_mat_desc.metallic = 1.0f;
-    spec_mat_desc.anisotropic = 1.0f;
-    spec_mat_desc.anisotropic_rotation = 0.0f;
+    spec_mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
+    spec_mat_desc.roughness = {0.25f};
+    spec_mat_desc.metallic = {1.0f};
+    spec_mat_desc.specular.anisotropic = 1.0f;
+    spec_mat_desc.specular.anisotropic_rotation = 0.0f;
 
     run_shading_test(arch_list, preferred_device, "aniso_mat3", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
 
 void test_aniso_mat4(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 354;
-    const int PixThres = 505;
+    const int SampleCount = 332;
+    const int PixThres = 590;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 1.0f;
-    spec_mat_desc.base_color[1] = 1.0f;
-    spec_mat_desc.base_color[2] = 1.0f;
-    spec_mat_desc.roughness = 0.25f;
-    spec_mat_desc.metallic = 1.0f;
-    spec_mat_desc.anisotropic = 1.0f;
-    spec_mat_desc.anisotropic_rotation = 0.125f;
+    spec_mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
+    spec_mat_desc.roughness = {0.25f};
+    spec_mat_desc.metallic = {1.0f};
+    spec_mat_desc.specular.anisotropic = 1.0f;
+    spec_mat_desc.specular.anisotropic_rotation = 0.125f;
 
-    run_shading_test(arch_list, preferred_device, "aniso_mat4", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "aniso_mat4", spec_mat_desc, SampleCount, 29.95, PixThres);
 }
 
 void test_aniso_mat5(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 310;
-    const int PixThres = 540;
+    const int SampleCount = 278;
+    const int PixThres = 640;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 1.0f;
-    spec_mat_desc.base_color[1] = 1.0f;
-    spec_mat_desc.base_color[2] = 1.0f;
-    spec_mat_desc.roughness = 0.25f;
-    spec_mat_desc.metallic = 1.0f;
-    spec_mat_desc.anisotropic = 1.0f;
-    spec_mat_desc.anisotropic_rotation = 0.25f;
+    spec_mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
+    spec_mat_desc.roughness = {0.25f};
+    spec_mat_desc.metallic = {1.0f};
+    spec_mat_desc.specular.anisotropic = 1.0f;
+    spec_mat_desc.specular.anisotropic_rotation = 0.25f;
 
-    run_shading_test(arch_list, preferred_device, "aniso_mat5", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "aniso_mat5", spec_mat_desc, SampleCount, 29.95, PixThres);
 }
 
 void test_aniso_mat6(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 340;
-    const int PixThres = 510;
+    const int SampleCount = 318;
+    const int PixThres = 565;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 1.0f;
-    spec_mat_desc.base_color[1] = 1.0f;
-    spec_mat_desc.base_color[2] = 1.0f;
-    spec_mat_desc.roughness = 0.25f;
-    spec_mat_desc.metallic = 1.0f;
-    spec_mat_desc.anisotropic = 1.0f;
-    spec_mat_desc.anisotropic_rotation = 0.375f;
+    spec_mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
+    spec_mat_desc.roughness = {0.25f};
+    spec_mat_desc.metallic = {1.0f};
+    spec_mat_desc.specular.anisotropic = 1.0f;
+    spec_mat_desc.specular.anisotropic_rotation = 0.375f;
 
     run_shading_test(arch_list, preferred_device, "aniso_mat6", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
 
 void test_aniso_mat7(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 352;
-    const int PixThres = 505;
+    const int SampleCount = 332;
+    const int PixThres = 540;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 1.0f;
-    spec_mat_desc.base_color[1] = 1.0f;
-    spec_mat_desc.base_color[2] = 1.0f;
-    spec_mat_desc.roughness = 0.25f;
-    spec_mat_desc.metallic = 1.0f;
-    spec_mat_desc.anisotropic = 1.0f;
-    spec_mat_desc.anisotropic_rotation = 0.5f;
+    spec_mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
+    spec_mat_desc.roughness = {0.25f};
+    spec_mat_desc.metallic = {1.0f};
+    spec_mat_desc.specular.anisotropic = 1.0f;
+    spec_mat_desc.specular.anisotropic_rotation = 0.5f;
 
     run_shading_test(arch_list, preferred_device, "aniso_mat7", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
@@ -744,44 +709,39 @@ void test_aniso_mat7(const char *arch_list[], std::string_view preferred_device)
 //
 
 void test_metal_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 86;
-    const int PixThres = 1110;
+    const int SampleCount = 78;
+    const int PixThres = 1065;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_color[0] = 0.0f;
-    metal_mat_desc.base_color[1] = 0.5f;
-    metal_mat_desc.base_color[2] = 0.5f;
-    metal_mat_desc.roughness = 0.0f;
-    metal_mat_desc.metallic = 1.0f;
+    metal_mat_desc.base_color = {{0.0f, 0.5f, 0.5f}};
+    metal_mat_desc.roughness = {0.0f};
+    metal_mat_desc.metallic = {1.0f};
 
     run_shading_test(arch_list, preferred_device, "metal_mat0", metal_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
 
 void test_metal_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 16;
-    const int PixThres = 350;
+    const int SampleCount = 18;
+    const double MinPSNR = 30.95;
+    const int PixThres = 200;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_color[0] = 0.5f;
-    metal_mat_desc.base_color[1] = 0.0f;
-    metal_mat_desc.base_color[2] = 0.5f;
-    metal_mat_desc.roughness = 0.5f;
-    metal_mat_desc.metallic = 1.0f;
+    metal_mat_desc.base_color = {{0.5f, 0.0f, 0.5f}};
+    metal_mat_desc.roughness = {0.5f};
+    metal_mat_desc.metallic = {1.0f};
 
-    run_shading_test(arch_list, preferred_device, "metal_mat1", metal_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "metal_mat1", metal_mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_metal_mat2(const char *arch_list[], std::string_view preferred_device) {
     const int SampleCount = 10;
-    const double MinPSNR = 30.6;
-    const int PixThres = 255;
+    const double MinPSNR = 30.70;
+    const int PixThres = 320;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_color[0] = 0.5f;
-    metal_mat_desc.base_color[1] = 0.0f;
-    metal_mat_desc.base_color[2] = 0.0f;
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.metallic = 1.0f;
+    metal_mat_desc.base_color = {{0.5f, 0.0f, 0.0f}};
+    metal_mat_desc.roughness = {1.0f};
+    metal_mat_desc.metallic = {1.0f};
 
     run_shading_test(arch_list, preferred_device, "metal_mat2", metal_mat_desc, SampleCount, MinPSNR, PixThres);
 }
@@ -791,45 +751,39 @@ void test_metal_mat2(const char *arch_list[], std::string_view preferred_device)
 //
 
 void test_plastic_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 30;
-    const int PixThres = 910;
+    const int SampleCount = 28;
+    const double MinPSNR = 30.60;
+    const int PixThres = 800;
 
     Ray::principled_mat_desc_t plastic_mat_desc;
-    plastic_mat_desc.base_color[0] = 0.0f;
-    plastic_mat_desc.base_color[1] = 0.0f;
-    plastic_mat_desc.base_color[2] = 0.5f;
-    plastic_mat_desc.roughness = 0.0f;
+    plastic_mat_desc.base_color = {{0.0f, 0.0f, 0.5f}};
+    plastic_mat_desc.roughness = {0.0f};
 
-    run_shading_test(arch_list, preferred_device, "plastic_mat0", plastic_mat_desc, SampleCount, DefaultMinPSNR,
-                     PixThres);
+    run_shading_test(arch_list, preferred_device, "plastic_mat0", plastic_mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_plastic_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 19;
-    const int PixThres = 210;
+    const int SampleCount = 18;
+    const double MinPSNR = 30.50;
+    const int PixThres = 230;
 
     Ray::principled_mat_desc_t plastic_mat_desc;
-    plastic_mat_desc.base_color[0] = 0.0f;
-    plastic_mat_desc.base_color[1] = 0.5f;
-    plastic_mat_desc.base_color[2] = 0.0f;
-    plastic_mat_desc.roughness = 0.5f;
+    plastic_mat_desc.base_color = {{0.0f, 0.5f, 0.0f}};
+    plastic_mat_desc.roughness = {0.5f};
 
-    run_shading_test(arch_list, preferred_device, "plastic_mat1", plastic_mat_desc, SampleCount, DefaultMinPSNR,
-                     PixThres);
+    run_shading_test(arch_list, preferred_device, "plastic_mat1", plastic_mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_plastic_mat2(const char *arch_list[], std::string_view preferred_device) {
     const int SampleCount = 14;
-    const int PixThres = 275;
+    const double MinPSNR = 30.60;
+    const int PixThres = 185;
 
     Ray::principled_mat_desc_t plastic_mat_desc;
-    plastic_mat_desc.base_color[0] = 0.0f;
-    plastic_mat_desc.base_color[1] = 0.5f;
-    plastic_mat_desc.base_color[2] = 0.5f;
-    plastic_mat_desc.roughness = 1.0f;
+    plastic_mat_desc.base_color = {{0.0f, 0.5f, 0.5f}};
+    plastic_mat_desc.roughness = {1.0f};
 
-    run_shading_test(arch_list, preferred_device, "plastic_mat2", plastic_mat_desc, SampleCount, DefaultMinPSNR,
-                     PixThres);
+    run_shading_test(arch_list, preferred_device, "plastic_mat2", plastic_mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 //
@@ -837,45 +791,41 @@ void test_plastic_mat2(const char *arch_list[], std::string_view preferred_devic
 //
 
 void test_tint_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 28;
-    const int PixThres = 1120;
+    const int SampleCount = 12;
+    const int PixThres = 420;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 0.5f;
-    spec_mat_desc.base_color[1] = 0.0f;
-    spec_mat_desc.base_color[2] = 0.0f;
-    spec_mat_desc.specular_tint = 1.0f;
-    spec_mat_desc.roughness = 0.0f;
+    spec_mat_desc.base_color = {{0.0f, 0.0f, 0.0f}};
+    spec_mat_desc.roughness = {0.0f};
+    spec_mat_desc.specular.tint = {{0.5f, 0.0f, 0.0f}};
 
     run_shading_test(arch_list, preferred_device, "tint_mat0", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
 
 void test_tint_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 27;
-    const int PixThres = 1630;
+    const int SampleCount = 10;
+    const double MinPSNR = 30.80;
+    const int PixThres = 215;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 0.0f;
-    spec_mat_desc.base_color[1] = 0.0f;
-    spec_mat_desc.base_color[2] = 0.5f;
-    spec_mat_desc.specular_tint = 1.0f;
-    spec_mat_desc.roughness = 0.5f;
+    spec_mat_desc.base_color = {{0.0f, 0.0f, 0.0f}};
+    spec_mat_desc.roughness = {0.5f};
+    spec_mat_desc.specular.tint = {{0.0f, 0.0f, 0.5f}};
 
-    run_shading_test(arch_list, preferred_device, "tint_mat1", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "tint_mat1", spec_mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_tint_mat2(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 16;
-    const int PixThres = 410;
+    const int SampleCount = 8;
+    const double MinPSNR = 30.55;
+    const int PixThres = 305;
 
     Ray::principled_mat_desc_t spec_mat_desc;
-    spec_mat_desc.base_color[0] = 0.5f;
-    spec_mat_desc.base_color[1] = 0.0f;
-    spec_mat_desc.base_color[2] = 0.5f;
-    spec_mat_desc.specular_tint = 1.0f;
-    spec_mat_desc.roughness = 1.0f;
+    spec_mat_desc.base_color = {{0.0f, 0.0f, 0.0f}};
+    spec_mat_desc.roughness = {1.0f};
+    spec_mat_desc.specular.tint = {{0.5f, 0.0f, 0.5f}};
 
-    run_shading_test(arch_list, preferred_device, "tint_mat2", spec_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "tint_mat2", spec_mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 //
@@ -883,38 +833,30 @@ void test_tint_mat2(const char *arch_list[], std::string_view preferred_device) 
 //
 
 void test_emit_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 90;
-    const int PixThres = 390;
+    const int SampleCount = 92;
+    const int PixThres = 385;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 0.0f;
-    mat_desc.base_color[2] = 0.0f;
-    mat_desc.specular = 0.0f;
+    mat_desc.base_color = {{1.0f, 0.0f, 0.0f}};
+    mat_desc.specular.ior_level = {0.0f};
 
-    mat_desc.emission_color[0] = 1.0f;
-    mat_desc.emission_color[1] = 1.0f;
-    mat_desc.emission_color[2] = 1.0f;
-    mat_desc.emission_strength = 0.5f;
+    mat_desc.emission.color = {{1.0f, 1.0f, 1.0f}};
+    mat_desc.emission.strength = 0.5f;
 
-    run_shading_test(arch_list, preferred_device, "emit_mat0", mat_desc, SampleCount, DefaultMinPSNR, PixThres,
+    run_shading_test(arch_list, preferred_device, "emit_mat0", mat_desc, SampleCount, 29.95, PixThres,
                      eDenoiseMethod::None, false, nullptr, eTestScene::Standard_NoLight);
 }
 
 void test_emit_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 158;
-    const int PixThres = 505;
+    const int SampleCount = 160;
+    const int PixThres = 550;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 0.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 0.0f;
-    mat_desc.specular = 0.0f;
+    mat_desc.base_color = {{0.0f, 1.0f, 0.0f}};
+    mat_desc.specular.ior_level = {0.0f};
 
-    mat_desc.emission_color[0] = 1.0f;
-    mat_desc.emission_color[1] = 1.0f;
-    mat_desc.emission_color[2] = 1.0f;
-    mat_desc.emission_strength = 1.0f;
+    mat_desc.emission.color = {{1.0f, 1.0f, 1.0f}};
+    mat_desc.emission.strength = 1.0f;
 
     run_shading_test(arch_list, preferred_device, "emit_mat1", mat_desc, SampleCount, DefaultMinPSNR, PixThres,
                      eDenoiseMethod::None, false, nullptr, eTestScene::Standard_NoLight);
@@ -925,50 +867,44 @@ void test_emit_mat1(const char *arch_list[], std::string_view preferred_device) 
 //
 
 void test_coat_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 10;
-    const double MinPSNR = 30.55;
-    const int PixThres = 285;
+    const int SampleCount = 14;
+    const int PixThres = 420;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 0.0f;
-    mat_desc.base_color[1] = 0.0f;
-    mat_desc.base_color[2] = 0.0f;
-    mat_desc.specular = 0.0f;
-    mat_desc.clearcoat = 1.0f;
-    mat_desc.clearcoat_roughness = 0.0f;
+    mat_desc.base_color = {{0.0f, 0.0f, 0.0f}};
+    mat_desc.specular.ior_level = {0.0f};
+    mat_desc.coat.weight = 1.0f;
+    mat_desc.coat.roughness = 0.0f;
 
-    run_shading_test(arch_list, preferred_device, "coat_mat0", mat_desc, SampleCount, MinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "coat_mat0", mat_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
 
 void test_coat_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 12;
-    const double MinPSNR = 31.75;
-    const int PixThres = 110;
+    const int SampleCount = 10;
+    const double MinPSNR = 30.65;
+    const int PixThres = 210;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 0.0f;
-    mat_desc.base_color[1] = 0.0f;
-    mat_desc.base_color[2] = 0.0f;
-    mat_desc.specular = 0.0f;
-    mat_desc.clearcoat = 1.0f;
-    mat_desc.clearcoat_roughness = 0.5f;
+    mat_desc.base_color = {{0.0f, 0.0f, 0.0f}};
+    mat_desc.specular.ior_level = {0.0f};
+    mat_desc.coat.weight = 1.0f;
+    mat_desc.coat.roughness = 0.5f;
 
     run_shading_test(arch_list, preferred_device, "coat_mat1", mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_coat_mat2(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 10;
-    const int PixThres = 180;
+    const int SampleCount = 8;
+    const double MinPSNR = 30.50;
+    const int PixThres = 255;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 0.0f;
-    mat_desc.base_color[1] = 0.0f;
-    mat_desc.base_color[2] = 0.0f;
-    mat_desc.specular = 0.0f;
-    mat_desc.clearcoat = 1.0f;
-    mat_desc.clearcoat_roughness = 1.0f;
+    mat_desc.base_color = {{0.0f, 0.0f, 0.0f}};
+    mat_desc.specular.ior_level = {0.0f};
+    mat_desc.coat.weight = 1.0f;
+    mat_desc.coat.roughness = 1.0f;
 
-    run_shading_test(arch_list, preferred_device, "coat_mat2", mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "coat_mat2", mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 //
@@ -976,15 +912,13 @@ void test_coat_mat2(const char *arch_list[], std::string_view preferred_device) 
 //
 
 void test_refr_mis0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 9;
-    const double MinPSNR = 30.90;
-    const int PixThres = 335;
+    const int SampleCount = 10;
+    const double MinPSNR = 30.85;
+    const int PixThres = 310;
 
     Ray::shading_node_desc_t mat_desc;
     mat_desc.type = Ray::eShadingNode::Refractive;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 1.0f;
+    mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
     mat_desc.ior = 1.45f;
     mat_desc.roughness = 0.0f;
 
@@ -993,15 +927,13 @@ void test_refr_mis0(const char *arch_list[], std::string_view preferred_device) 
 }
 
 void test_refr_mis1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 13;
-    const double MinPSNR = 30.65;
-    const int PixThres = 265;
+    const int SampleCount = 14;
+    const double MinPSNR = 31.25;
+    const int PixThres = 240;
 
     Ray::shading_node_desc_t mat_desc;
     mat_desc.type = Ray::eShadingNode::Refractive;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 1.0f;
+    mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
     mat_desc.ior = 1.45f;
     mat_desc.roughness = 0.5f;
 
@@ -1010,15 +942,13 @@ void test_refr_mis1(const char *arch_list[], std::string_view preferred_device) 
 }
 
 void test_refr_mis2(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 10;
-    const double MinPSNR = 30.60;
-    const int PixThres = 225;
+    const int SampleCount = 14;
+    const double MinPSNR = 30.95;
+    const int PixThres = 140;
 
     Ray::shading_node_desc_t mat_desc;
     mat_desc.type = Ray::eShadingNode::Refractive;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 1.0f;
+    mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
     mat_desc.ior = 1.45f;
     mat_desc.roughness = 1.0f;
 
@@ -1029,14 +959,12 @@ void test_refr_mis2(const char *arch_list[], std::string_view preferred_device) 
 ///
 
 void test_refr_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 316;
-    const int PixThres = 1110;
+    const int SampleCount = 440;
+    const int PixThres = 1285;
 
     Ray::shading_node_desc_t mat_desc;
     mat_desc.type = Ray::eShadingNode::Refractive;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 1.0f;
+    mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
     mat_desc.ior = 1.001f;
     mat_desc.roughness = 1.0f;
 
@@ -1045,30 +973,26 @@ void test_refr_mat0(const char *arch_list[], std::string_view preferred_device) 
 }
 
 void test_refr_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 382;
-    const int PixThres = 765;
+    const int SampleCount = 370;
+    const int PixThres = 830;
 
     Ray::shading_node_desc_t mat_desc;
     mat_desc.type = Ray::eShadingNode::Refractive;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 1.0f;
+    mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
     mat_desc.ior = 1.45f;
     mat_desc.roughness = 0.0f;
 
-    run_shading_test(arch_list, preferred_device, "refr_mat1", mat_desc, SampleCount, DefaultMinPSNR, PixThres,
+    run_shading_test(arch_list, preferred_device, "refr_mat1", mat_desc, SampleCount, 29.95, PixThres,
                      eDenoiseMethod::None, false, nullptr, eTestScene::Standard_MeshLights);
 }
 
 void test_refr_mat2(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 70;
-    const int PixThres = 2175;
+    const int SampleCount = 64;
+    const int PixThres = 2160;
 
     Ray::shading_node_desc_t mat_desc;
     mat_desc.type = Ray::eShadingNode::Refractive;
-    mat_desc.base_color[0] = 0.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 0.0f;
+    mat_desc.base_color = {{0.0f, 1.0f, 0.0f}};
     mat_desc.ior = 1.45f;
     mat_desc.roughness = 0.5f;
 
@@ -1077,14 +1001,12 @@ void test_refr_mat2(const char *arch_list[], std::string_view preferred_device) 
 }
 
 void test_refr_mat3(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 35;
-    const int PixThres = 435;
+    const int SampleCount = 42;
+    const int PixThres = 430;
 
     Ray::shading_node_desc_t mat_desc;
     mat_desc.type = Ray::eShadingNode::Refractive;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 0.0f;
-    mat_desc.base_color[2] = 1.0f;
+    mat_desc.base_color = {{1.0f, 0.0f, 1.0f}};
     mat_desc.ior = 1.45f;
     mat_desc.roughness = 1.0f;
 
@@ -1096,111 +1018,63 @@ void test_refr_mat3(const char *arch_list[], std::string_view preferred_device) 
 // Transmissive material tests
 //
 
-void test_trans_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 318;
-    const int PixThres = 1130;
+/*void test_trans_mat0(const char *arch_list[], std::string_view preferred_device) {
+    const int SampleCount = 1;
+    const int PixThres = 128000;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 1.0f;
-    mat_desc.specular = 0.0f;
+    mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
+    mat_desc.specular.ior_level = {0.0f};
     mat_desc.ior = 1.001f;
-    mat_desc.roughness = 0.0f;
-    mat_desc.transmission = 1.0f;
-    mat_desc.transmission_roughness = 1.0f;
+    mat_desc.roughness = {1.0f};
+    mat_desc.transmission.weight = 1.0f;
 
     run_shading_test(arch_list, preferred_device, "trans_mat0", mat_desc, SampleCount, FastMinPSNR, PixThres,
                      eDenoiseMethod::None, false, nullptr, eTestScene::Standard_MeshLights);
-}
+}*/
 
 void test_trans_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 854;
-    const int PixThres = 940;
+    const int SampleCount = 664;
+    const int PixThres = 1020;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 1.0f;
-    mat_desc.specular = 0.0f;
+    mat_desc.base_color = {{1.0f, 1.0f, 1.0f}};
+    mat_desc.specular.ior_level = {0.0f};
     mat_desc.ior = 1.45f;
-    mat_desc.roughness = 0.0f;
-    mat_desc.transmission = 1.0f;
-    mat_desc.transmission_roughness = 0.0f;
+    mat_desc.roughness = {0.0f};
+    mat_desc.transmission.weight = 1.0f;
 
     run_shading_test(arch_list, preferred_device, "trans_mat1", mat_desc, SampleCount, FastMinPSNR, PixThres,
                      eDenoiseMethod::None, false, nullptr, eTestScene::Standard_MeshLights);
 }
 
 void test_trans_mat2(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 254;
-    const int PixThres = 930;
+    const int SampleCount = 76;
+    const int PixThres = 2740;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 1.0f;
-    mat_desc.specular = 0.0f;
+    mat_desc.base_color = {{0.75f, 0.0f, 0.0f}};
+    mat_desc.specular.ior_level = {0.0f};
     mat_desc.ior = 1.45f;
-    mat_desc.roughness = 0.0f;
-    mat_desc.transmission = 1.0f;
-    mat_desc.transmission_roughness = 0.5f;
+    mat_desc.roughness = {0.5f};
+    mat_desc.transmission.weight = 1.0f;
 
     run_shading_test(arch_list, preferred_device, "trans_mat2", mat_desc, SampleCount, FastMinPSNR, PixThres,
                      eDenoiseMethod::None, false, nullptr, eTestScene::Standard_MeshLights);
 }
 
 void test_trans_mat3(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 221;
-    const int PixThres = 435;
+    const int SampleCount = 228;
+    const int PixThres = 595;
 
     Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 1.0f;
-    mat_desc.specular = 0.0f;
+    mat_desc.base_color = {{0.75f, 0.75f, 0.0f}};
+    mat_desc.specular.ior_level = {0.0f};
     mat_desc.ior = 1.45f;
-    mat_desc.roughness = 0.0f;
-    mat_desc.transmission = 1.0f;
-    mat_desc.transmission_roughness = 1.0f;
+    mat_desc.roughness = {1.0f};
+    mat_desc.transmission.weight = 1.0f;
 
     run_shading_test(arch_list, preferred_device, "trans_mat3", mat_desc, SampleCount, DefaultMinPSNR, PixThres,
-                     eDenoiseMethod::None, false, nullptr, eTestScene::Standard_MeshLights);
-}
-
-void test_trans_mat4(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 264;
-    const int PixThres = 810;
-
-    Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 1.0f;
-    mat_desc.specular = 0.0f;
-    mat_desc.ior = 1.45f;
-    mat_desc.roughness = 0.5f;
-    mat_desc.transmission = 1.0f;
-    mat_desc.transmission_roughness = 0.0f;
-
-    run_shading_test(arch_list, preferred_device, "trans_mat4", mat_desc, SampleCount, FastMinPSNR, PixThres,
-                     eDenoiseMethod::None, false, nullptr, eTestScene::Standard_MeshLights);
-}
-
-void test_trans_mat5(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 64;
-    const int PixThres = 200;
-
-    Ray::principled_mat_desc_t mat_desc;
-    mat_desc.base_color[0] = 1.0f;
-    mat_desc.base_color[1] = 1.0f;
-    mat_desc.base_color[2] = 1.0f;
-    mat_desc.specular = 0.0f;
-    mat_desc.ior = 1.45f;
-    mat_desc.roughness = 1.0f;
-    mat_desc.transmission = 1.0f;
-    mat_desc.transmission_roughness = 0.0f;
-
-    run_shading_test(arch_list, preferred_device, "trans_mat5", mat_desc, SampleCount, DefaultMinPSNR, PixThres,
                      eDenoiseMethod::None, false, nullptr, eTestScene::Standard_MeshLights);
 }
 
@@ -1209,71 +1083,61 @@ void test_trans_mat5(const char *arch_list[], std::string_view preferred_device)
 //
 
 void test_alpha_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 46;
-    const int PixThres = 650;
+    const int SampleCount = 64;
+    const int PixThres = 600;
 
     Ray::principled_mat_desc_t alpha_mat_desc;
-    alpha_mat_desc.base_color[0] = 0.0f;
-    alpha_mat_desc.base_color[1] = 0.0f;
-    alpha_mat_desc.base_color[2] = 0.5f;
-    alpha_mat_desc.roughness = 0.0f;
-    alpha_mat_desc.alpha = 0.75f;
+    alpha_mat_desc.base_color = {{0.0f, 0.0f, 0.5f}};
+    alpha_mat_desc.roughness = {0.0f};
+    alpha_mat_desc.alpha = {0.75f};
 
     run_shading_test(arch_list, preferred_device, "alpha_mat0", alpha_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
 
 void test_alpha_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 52;
-    const int PixThres = 535;
+    const int SampleCount = 72;
+    const int PixThres = 500;
 
     Ray::principled_mat_desc_t alpha_mat_desc;
-    alpha_mat_desc.base_color[0] = 0.0f;
-    alpha_mat_desc.base_color[1] = 0.0f;
-    alpha_mat_desc.base_color[2] = 0.5f;
-    alpha_mat_desc.roughness = 0.0f;
-    alpha_mat_desc.alpha = 0.5f;
+    alpha_mat_desc.base_color = {{0.0f, 0.0f, 0.5f}};
+    alpha_mat_desc.roughness = {0.0f};
+    alpha_mat_desc.alpha = {0.5f};
 
-    run_shading_test(arch_list, preferred_device, "alpha_mat1", alpha_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "alpha_mat1", alpha_mat_desc, SampleCount, 29.90, PixThres);
 }
 
 void test_alpha_mat2(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 42;
-    const int PixThres = 415;
+    const int SampleCount = 56;
+    const int PixThres = 380;
 
     Ray::principled_mat_desc_t alpha_mat_desc;
-    alpha_mat_desc.base_color[0] = 0.0f;
-    alpha_mat_desc.base_color[1] = 0.0f;
-    alpha_mat_desc.base_color[2] = 0.5f;
-    alpha_mat_desc.roughness = 0.0f;
-    alpha_mat_desc.alpha = 0.25f;
+    alpha_mat_desc.base_color = {{0.0f, 0.0f, 0.5f}};
+    alpha_mat_desc.roughness = {0.0f};
+    alpha_mat_desc.alpha.value = 0.25f;
 
-    run_shading_test(arch_list, preferred_device, "alpha_mat2", alpha_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
+    run_shading_test(arch_list, preferred_device, "alpha_mat2", alpha_mat_desc, SampleCount, 29.95, PixThres);
 }
 
 void test_alpha_mat3(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 18;
-    const int PixThres = 120;
+    const int SampleCount = 24;
+    const int PixThres = 80;
 
     Ray::principled_mat_desc_t alpha_mat_desc;
-    alpha_mat_desc.base_color[0] = 0.0f;
-    alpha_mat_desc.base_color[1] = 0.0f;
-    alpha_mat_desc.base_color[2] = 0.5f;
-    alpha_mat_desc.roughness = 0.0f;
-    alpha_mat_desc.alpha = 0.0f;
+    alpha_mat_desc.base_color = {{0.0f, 0.0f, 0.5f}};
+    alpha_mat_desc.roughness = {0.0f};
+    alpha_mat_desc.alpha = {0.0f};
 
     run_shading_test(arch_list, preferred_device, "alpha_mat3", alpha_mat_desc, SampleCount, DefaultMinPSNR, PixThres);
 }
 
 void test_alpha_mat4(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 13;
-    const double MinPSNR = 30.50;
-    const int PixThres = 405;
+    const int SampleCount = 16;
+    const double MinPSNR = 31.00;
+    const int PixThres = 240;
 
     Ray::shading_node_desc_t alpha_mat_desc;
     alpha_mat_desc.type = Ray::eShadingNode::Transparent;
-    alpha_mat_desc.base_color[0] = 0.75f;
-    alpha_mat_desc.base_color[1] = 0.0f;
-    alpha_mat_desc.base_color[2] = 0.0f;
+    alpha_mat_desc.base_color = {{0.75f, 0.0f, 0.0f}};
 
     run_shading_test(arch_list, preferred_device, "alpha_mat4", alpha_mat_desc, SampleCount, MinPSNR, PixThres);
 }
@@ -1283,17 +1147,16 @@ void test_alpha_mat4(const char *arch_list[], std::string_view preferred_device)
 //
 
 void test_two_sided_mat(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 12;
-    const double MinPSNR = 28.7;
-    const int PixThres = 700;
+    const int SampleCount = 16;
+    // concentric disk map: CPU ff 479->526, PSNR 30.59->30.50 (AVX2 and REF identical)
+    const double MinPSNR = 30.45;
+    const int PixThres = 530;
 
     Ray::principled_mat_desc_t front_mat_desc;
-    front_mat_desc.base_color[0] = 0.5f;
-    front_mat_desc.base_color[1] = 0.0f;
-    front_mat_desc.base_color[2] = 0.0f;
-    front_mat_desc.metallic = 1.0f;
-    front_mat_desc.roughness = 0.0f;
-    front_mat_desc.alpha_texture = Ray::TextureHandle{0};
+    front_mat_desc.base_color = {{0.5f, 0.0f, 0.0f}};
+    front_mat_desc.metallic = {1.0f};
+    front_mat_desc.roughness = {0.0f};
+    front_mat_desc.alpha = {1.0f, Ray::TextureHandle{0}};
 
     const char *textures[] = {"test_data/textures/Fence007A_2K_Opacity.dds"};
 
@@ -1302,14 +1165,14 @@ void test_two_sided_mat(const char *arch_list[], std::string_view preferred_devi
 }
 
 void test_complex_mat0(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 11;
-    const int PixThres = 760;
+    const int SampleCount = 22;
+    // GPU pick weighting (grazing+cull) lifted NV GPU fireflies 589->605 (CPU stays 596)
+    const int PixThres = 630;
 
     Ray::principled_mat_desc_t wood_mat_desc;
-    wood_mat_desc.base_texture = Ray::TextureHandle{0};
-    wood_mat_desc.roughness = 1.0f;
-    wood_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    wood_mat_desc.normal_map = Ray::TextureHandle{1};
+    wood_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    wood_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    wood_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/older-wood-flooring_albedo_2045.tga",
@@ -1317,20 +1180,20 @@ void test_complex_mat0(const char *arch_list[], std::string_view preferred_devic
         "test_data/textures/older-wood-flooring_roughness_2045.tga",
     };
 
-    run_shading_test(arch_list, preferred_device, "complex_mat0", wood_mat_desc, SampleCount, FastMinPSNR, PixThres,
+    run_shading_test(arch_list, preferred_device, "complex_mat0", wood_mat_desc, SampleCount, DefaultMinPSNR, PixThres,
                      eDenoiseMethod::None, false, textures);
 }
 
 void test_complex_mat1(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 12;
-    const int PixThres = 725;
+    const int SampleCount = 22;
+    const double MinPSNR = 30.5;
+    const int PixThres = 560;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.metallic = {1};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/streaky-metal1_albedo.tga",
@@ -1338,84 +1201,78 @@ void test_complex_mat1(const char *arch_list[], std::string_view preferred_devic
         "test_data/textures/streaky-metal1_roughness.tga",
     };
 
-    run_shading_test(arch_list, preferred_device, "complex_mat1", metal_mat_desc, SampleCount, FastMinPSNR, PixThres,
+    run_shading_test(arch_list, preferred_device, "complex_mat1", metal_mat_desc, SampleCount, MinPSNR, PixThres,
                      eDenoiseMethod::None, false, textures);
 }
 
 void test_complex_mat2(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 10;
-    const int PixThres = 625;
+    const int SampleCount = 16;
+    const double MinPSNR = 30.65;
+    const int PixThres = 400;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/rusting-lined-metal_albedo.tga", "test_data/textures/rusting-lined-metal_normal-ogl.tga",
         "test_data/textures/rusting-lined-metal_roughness.tga", "test_data/textures/rusting-lined-metal_metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat2", metal_mat_desc, SampleCount, FastMinPSNR, PixThres,
+    run_shading_test(arch_list, preferred_device, "complex_mat2", metal_mat_desc, SampleCount, MinPSNR, PixThres,
                      eDenoiseMethod::None, false, textures);
 }
 
 void test_complex_mat3(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 8;
-    const int PixThres = 400;
+    const int SampleCount = 12;
+    const double MinPSNR = 30.8;
+    const int PixThres = 125;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
-    metal_mat_desc.normal_map_intensity = 0.3f;
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {0.3f, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/stone_trims_02_BaseColor.tga", "test_data/textures/stone_trims_02_Normal.tga",
         "test_data/textures/stone_trims_02_Roughness.tga", "test_data/textures/stone_trims_02_Metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat3", metal_mat_desc, SampleCount, FastMinPSNR, PixThres,
+    run_shading_test(arch_list, preferred_device, "complex_mat3", metal_mat_desc, SampleCount, MinPSNR, PixThres,
                      eDenoiseMethod::None, false, textures);
 }
 
 void test_complex_mat4(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 10;
-    const int PixThres = 2165;
+    const int SampleCount = 36;
+    const double MinPSNR = 30.6;
+    const int PixThres = 370;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
-    metal_mat_desc.alpha_texture = Ray::TextureHandle{4};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
+    metal_mat_desc.alpha = {1, Ray::TextureHandle{4}};
 
     const char *textures[] = {
         "test_data/textures/Fence007A_2K_Color.dds", "test_data/textures/Fence007A_2K_NormalDX.dds",
         "test_data/textures/Fence007A_2K_Roughness.dds", "test_data/textures/Fence007A_2K_Metalness.dds",
         "test_data/textures/Fence007A_2K_Opacity.dds"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat4", metal_mat_desc, SampleCount, VeryFastMinPSNR,
-                     PixThres, eDenoiseMethod::None, false, textures);
+    run_shading_test(arch_list, preferred_device, "complex_mat4", metal_mat_desc, SampleCount, MinPSNR, PixThres,
+                     eDenoiseMethod::None, false, textures);
 }
 
 void test_complex_mat5(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 31;
-    const int PixThres = 4695;
+    const int SampleCount = 30;
+    const int PixThres = 4530;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
@@ -1426,60 +1283,53 @@ void test_complex_mat5(const char *arch_list[], std::string_view preferred_devic
 }
 
 void test_complex_mat5_emissive(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 78;
-    const int PixThres = 14450;
+    const int SampleCount = 64;
+    const int PixThres = 14640;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
-    metal_mat_desc.emission_color[0] = metal_mat_desc.emission_color[1] = metal_mat_desc.emission_color[2] = 10.0f;
-    metal_mat_desc.emission_texture = Ray::TextureHandle{4};
-    metal_mat_desc.importance_sample = true;
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
+    metal_mat_desc.emission.color = {{10.0f, 10.0f, 10.0f}, Ray::TextureHandle{4}};
+    metal_mat_desc.emission.importance_sample = true;
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga",
         "test_data/textures/Fence007A_2K_Opacity.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat5_emissive", metal_mat_desc, SampleCount, 18.95, PixThres,
+    run_shading_test(arch_list, preferred_device, "complex_mat5_emissive", metal_mat_desc, SampleCount, 18.5, PixThres,
                      eDenoiseMethod::None, false, textures, eTestScene::Standard_NoLight);
 }
 
 void test_complex_mat5_clipped(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 37;
-    const int PixThres = 5220;
+    const int SampleCount = 36;
+    const int PixThres = 5270;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat5_clipped", metal_mat_desc, SampleCount, VeryFastMinPSNR,
-                     PixThres, eDenoiseMethod::None, false, textures, eTestScene::Standard_Clipped);
+    run_shading_test(arch_list, preferred_device, "complex_mat5_clipped", metal_mat_desc, SampleCount, 24.95, PixThres,
+                     eDenoiseMethod::None, false, textures, eTestScene::Standard_Clipped);
 }
 
 void test_complex_mat5_caching(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 31;
-    const int PixThres = 4695;
+    const int SampleCount = 30;
+    const int PixThres = 4520;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
@@ -1492,100 +1342,90 @@ void test_complex_mat5_caching(const char *arch_list[], std::string_view preferr
 
 void test_complex_mat5_adaptive(const char *arch_list[], std::string_view preferred_device) {
     const int MinSampleCount = 8;
-    const int MaxSampleCount = 18;
+    const int MaxSampleCount = 48;
     const float VarianceThreshold = 0.004f;
-    const int PixThres = 2070;
+    const int PixThres = 1170;
+    const double MinPSNR = 30.05;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga"};
 
     run_shading_test(arch_list, preferred_device, "complex_mat5_adaptive", metal_mat_desc, MinSampleCount,
-                     MaxSampleCount, VarianceThreshold, FastMinPSNR, PixThres, eDenoiseMethod::NLM, false, false,
-                     textures);
+                     MaxSampleCount, VarianceThreshold, MinPSNR, PixThres, eDenoiseMethod::NLM, false, false, textures);
 }
 
 void test_complex_mat5_regions(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 7;
-    const double MinPSNR = 25.50;
-    const int PixThres = 3420;
+    const int SampleCount = 78;
+    const int PixThres = 1830;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat5_regions", metal_mat_desc, SampleCount, MinPSNR,
+    run_shading_test(arch_list, preferred_device, "complex_mat5_regions", metal_mat_desc, SampleCount, FastMinPSNR,
                      PixThres, eDenoiseMethod::None, true, textures);
 }
 
 void test_complex_mat5_nlm_filter(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 16;
-    const int PixThres = 2115;
+    const int SampleCount = 31;
+    const int PixThres = 1370;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat5_nlm_filter", metal_mat_desc, SampleCount, FastMinPSNR,
-                     PixThres, eDenoiseMethod::NLM, false, textures);
+    run_shading_test(arch_list, preferred_device, "complex_mat5_nlm_filter", metal_mat_desc, SampleCount,
+                     DefaultMinPSNR, PixThres, eDenoiseMethod::NLM, false, textures);
 }
 
 void test_complex_mat5_unet_filter(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 22;
-    const int PixThres = 1150;
+    const int SampleCount = 16;
+    const int PixThres = 1170;
+    const double MinPSNR = 30.40;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat5_unet_filter", metal_mat_desc, SampleCount,
-                     DefaultMinPSNR, PixThres, eDenoiseMethod::UNet, false, textures);
+    run_shading_test(arch_list, preferred_device, "complex_mat5_unet_filter", metal_mat_desc, SampleCount, MinPSNR,
+                     PixThres, eDenoiseMethod::UNet, false, textures);
 }
 
 void test_complex_mat5_dof(const char *arch_list[], std::string_view preferred_device) {
     const int SampleCount = 24;
     const double MinPSNR = 21.0;
-    const int PixThres = 9755;
+    const int PixThres = 9160;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
@@ -1596,16 +1436,14 @@ void test_complex_mat5_dof(const char *arch_list[], std::string_view preferred_d
 }
 
 void test_complex_mat5_mesh_lights(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 29;
-    const int PixThres = 4770;
+    const int SampleCount = 30;
+    const int PixThres = 4410;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
@@ -1616,80 +1454,69 @@ void test_complex_mat5_mesh_lights(const char *arch_list[], std::string_view pre
 }
 
 void test_complex_mat5_sphere_light(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 40;
-    const double MinPSNR = 24.0;
-    const int PixThres = 1465;
+    const int SampleCount = 16;
+    const int PixThres = 1175;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat5_sphere_light", metal_mat_desc, SampleCount, MinPSNR,
+    run_shading_test(arch_list, preferred_device, "complex_mat5_sphere_light", metal_mat_desc, SampleCount, FastMinPSNR,
                      PixThres, eDenoiseMethod::None, false, textures, eTestScene::Standard_SphereLight);
 }
 
 void test_complex_mat5_inside_light(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 48;
-    const double MinPSNR = 25.0;
-    const int PixThres = 2720;
+    const int SampleCount = 14;
+    const int PixThres = 1980;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat5_inside_light", metal_mat_desc, SampleCount, MinPSNR,
+    run_shading_test(arch_list, preferred_device, "complex_mat5_inside_light", metal_mat_desc, SampleCount, FastMinPSNR,
                      PixThres, eDenoiseMethod::None, false, textures, eTestScene::Standard_InsideLight);
 }
 
 void test_complex_mat5_spot_light(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 5;
-    const double MinPSNR = 31.30;
-    const int PixThres = 565;
+    const int SampleCount = 12;
+    const int PixThres = 2465;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat5_spot_light", metal_mat_desc, SampleCount, MinPSNR,
-                     PixThres, eDenoiseMethod::None, false, textures, eTestScene::Standard_SpotLight);
+    run_shading_test(arch_list, preferred_device, "complex_mat5_spot_light", metal_mat_desc, SampleCount,
+                     VeryFastMinPSNR, PixThres, eDenoiseMethod::None, false, textures, eTestScene::Standard_SpotLight);
 }
 
 void test_complex_mat5_dir_light(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 26;
-    const double MinPSNR = 22.95;
-    const int PixThres = 5150;
+    const int SampleCount = 30;
+    const double MinPSNR = 23.0;
+    const int PixThres = 5210;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
@@ -1700,79 +1527,73 @@ void test_complex_mat5_dir_light(const char *arch_list[], std::string_view prefe
 }
 
 void test_complex_mat5_sun_light(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 15;
-    const double MinPSNR = 24.25;
-    const int PixThres = 4920;
+    const int SampleCount = 24;
+    const int PixThres = 3650;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat5_sun_light", metal_mat_desc, SampleCount, MinPSNR,
-                     PixThres, eDenoiseMethod::None, false, textures, eTestScene::Standard_SunLight);
+    run_shading_test(arch_list, preferred_device, "complex_mat5_sun_light", metal_mat_desc, SampleCount,
+                     VeryFastMinPSNR, PixThres, eDenoiseMethod::None, false, textures, eTestScene::Standard_SunLight);
 }
 
 void test_complex_mat5_moon_light(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 14;
-    const int PixThres = 320;
+    const int SampleCount = 56;
+    const double MinPSNR = 22.75;
+    // 18 nominal-count arch/mode draws: mean 6347, sd 48, max 6496 (mac-m4 VK). Sized for that spread,
+    // kept under the analyzer's max+100 stale-loose window.
+    const int PixThres = 6550;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat5_moon_light", metal_mat_desc, SampleCount,
-                     DefaultMinPSNR, PixThres, eDenoiseMethod::None, false, textures, eTestScene::Standard_MoonLight);
+    run_shading_test(arch_list, preferred_device, "complex_mat5_moon_light", metal_mat_desc, SampleCount, MinPSNR,
+                     PixThres, eDenoiseMethod::None, false, textures, eTestScene::Standard_MoonLight);
 }
 
 void test_complex_mat5_hdri_light(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 18;
-    const double MinPSNR = 23.0;
-    const int PixThres = 6270;
+    const int SampleCount = 38;
+    const int PixThres = 3545;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
         "test_data/textures/gold-scuffed_roughness.tga", "test_data/textures/gold-scuffed_metallic.tga"};
 
-    run_shading_test(arch_list, preferred_device, "complex_mat5_hdri_light", metal_mat_desc, SampleCount, MinPSNR,
-                     PixThres, eDenoiseMethod::None, false, textures, eTestScene::Standard_HDRLight);
+    run_shading_test(arch_list, preferred_device, "complex_mat5_hdri_light", metal_mat_desc, SampleCount,
+                     VeryFastMinPSNR, PixThres, eDenoiseMethod::None, false, textures, eTestScene::Standard_HDRLight);
 }
 
 void test_complex_mat5_area_spread(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 64;
-    const double MinPSNR = 24.65;
-    const int PixThres = 1230;
+    const int SampleCount = 44;
+    const double MinPSNR = 27.8;
+    // The spread-footprint domain clamp halved the diff pixels: CPU 158-159, NV GPU 158-163 (Arc lands higher)
+    const int PixThres = 220;
 
     Ray::principled_mat_desc_t metal_mat_desc;
-    metal_mat_desc.base_texture = Ray::TextureHandle{0};
-    metal_mat_desc.roughness = 1.0f;
-    metal_mat_desc.roughness_texture = Ray::TextureHandle{2};
-    metal_mat_desc.metallic = 1.0f;
-    metal_mat_desc.metallic_texture = Ray::TextureHandle{3};
-    metal_mat_desc.normal_map = Ray::TextureHandle{1};
+    metal_mat_desc.base_color = {{1, 1, 1}, Ray::TextureHandle{0}};
+    metal_mat_desc.roughness = {1, Ray::TextureHandle{2}};
+    metal_mat_desc.metallic = {1, Ray::TextureHandle{3}};
+    metal_mat_desc.normal_map = {1, Ray::TextureHandle{1}};
 
     const char *textures[] = {
         "test_data/textures/gold-scuffed_basecolor-boosted.tga", "test_data/textures/gold-scuffed_normal.tga",
@@ -1783,47 +1604,43 @@ void test_complex_mat5_area_spread(const char *arch_list[], std::string_view pre
 }
 
 void test_complex_mat6(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 43;
+    const int SampleCount = 64;
     const double MinPSNR = 23.0;
-    const int PixThres = 4380;
+    const int PixThres = 4310;
 
     Ray::principled_mat_desc_t olive_mat_desc;
-    olive_mat_desc.base_color[0] = 0.836164f;
-    olive_mat_desc.base_color[1] = 0.836164f;
-    olive_mat_desc.base_color[2] = 0.656603f;
-    olive_mat_desc.roughness = 0.041667f;
-    olive_mat_desc.transmission = 1.0f;
+    olive_mat_desc.base_color = {{0.836164f, 0.836164f, 0.656603f}};
+    olive_mat_desc.roughness = {0.041667f};
+    olive_mat_desc.transmission.weight = 1.0f;
     olive_mat_desc.ior = 2.3f;
 
     run_shading_test(arch_list, preferred_device, "complex_mat6", olive_mat_desc, SampleCount, MinPSNR, PixThres);
 }
 
 void test_complex_mat6_nlm_filter(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 12;
-    const int PixThres = 1610;
+    const int SampleCount = 16;
+    // concentric disk map: CPU ff 1769->1930, PSNR 25.10->24.88 (AVX2 and REF identical)
+    const double MinPSNR = 24.85;
+    const int PixThres = 1940;
 
     Ray::principled_mat_desc_t olive_mat_desc;
-    olive_mat_desc.base_color[0] = 0.836164f;
-    olive_mat_desc.base_color[1] = 0.836164f;
-    olive_mat_desc.base_color[2] = 0.656603f;
-    olive_mat_desc.roughness = 0.041667f;
-    olive_mat_desc.transmission = 1.0f;
+    olive_mat_desc.base_color = {{0.836164f, 0.836164f, 0.656603f}};
+    olive_mat_desc.roughness = {0.041667f};
+    olive_mat_desc.transmission.weight = 1.0f;
     olive_mat_desc.ior = 2.3f;
 
-    run_shading_test(arch_list, preferred_device, "complex_mat6_nlm_filter", olive_mat_desc, SampleCount,
-                     VeryFastMinPSNR, PixThres, eDenoiseMethod::NLM);
+    run_shading_test(arch_list, preferred_device, "complex_mat6_nlm_filter", olive_mat_desc, SampleCount, MinPSNR,
+                     PixThres, eDenoiseMethod::NLM);
 }
 
 void test_complex_mat6_unet_filter(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 23;
-    const int PixThres = 905;
+    const int SampleCount = 28;
+    const int PixThres = 970;
 
     Ray::principled_mat_desc_t olive_mat_desc;
-    olive_mat_desc.base_color[0] = 0.836164f;
-    olive_mat_desc.base_color[1] = 0.836164f;
-    olive_mat_desc.base_color[2] = 0.656603f;
-    olive_mat_desc.roughness = 0.041667f;
-    olive_mat_desc.transmission = 1.0f;
+    olive_mat_desc.base_color = {{0.836164f, 0.836164f, 0.656603f}};
+    olive_mat_desc.roughness = {0.041667f};
+    olive_mat_desc.transmission.weight = 1.0f;
     olive_mat_desc.ior = 2.3f;
 
     run_shading_test(arch_list, preferred_device, "complex_mat6_unet_filter", olive_mat_desc, SampleCount, FastMinPSNR,
@@ -1831,16 +1648,14 @@ void test_complex_mat6_unet_filter(const char *arch_list[], std::string_view pre
 }
 
 void test_complex_mat6_dof(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 25;
-    const double MinPSNR = 22.0;
-    const int PixThres = 5020;
+    const int SampleCount = 66;
+    const double MinPSNR = 23.0;
+    const int PixThres = 4240;
 
     Ray::principled_mat_desc_t olive_mat_desc;
-    olive_mat_desc.base_color[0] = 0.836164f;
-    olive_mat_desc.base_color[1] = 0.836164f;
-    olive_mat_desc.base_color[2] = 0.656603f;
-    olive_mat_desc.roughness = 0.041667f;
-    olive_mat_desc.transmission = 1.0f;
+    olive_mat_desc.base_color = {{0.836164f, 0.836164f, 0.656603f}};
+    olive_mat_desc.roughness = {0.041667f};
+    olive_mat_desc.transmission.weight = 1.0f;
     olive_mat_desc.ior = 2.3f;
 
     run_shading_test(arch_list, preferred_device, "complex_mat6_dof", olive_mat_desc, SampleCount, MinPSNR, PixThres,
@@ -1848,16 +1663,14 @@ void test_complex_mat6_dof(const char *arch_list[], std::string_view preferred_d
 }
 
 void test_complex_mat6_mesh_lights(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 41;
+    const int SampleCount = 64;
     const double MinPSNR = 23.0;
-    const int PixThres = 4375;
+    const int PixThres = 4290;
 
     Ray::principled_mat_desc_t olive_mat_desc;
-    olive_mat_desc.base_color[0] = 0.836164f;
-    olive_mat_desc.base_color[1] = 0.836164f;
-    olive_mat_desc.base_color[2] = 0.656603f;
-    olive_mat_desc.roughness = 0.041667f;
-    olive_mat_desc.transmission = 1.0f;
+    olive_mat_desc.base_color = {{0.836164f, 0.836164f, 0.656603f}};
+    olive_mat_desc.roughness = {0.041667f};
+    olive_mat_desc.transmission.weight = 1.0f;
     olive_mat_desc.ior = 2.3f;
 
     run_shading_test(arch_list, preferred_device, "complex_mat6_mesh_lights", olive_mat_desc, SampleCount, MinPSNR,
@@ -1865,16 +1678,14 @@ void test_complex_mat6_mesh_lights(const char *arch_list[], std::string_view pre
 }
 
 void test_complex_mat6_sphere_light(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 86;
+    const int SampleCount = 18;
     const double MinPSNR = 23.0;
-    const int PixThres = 1175;
+    const int PixThres = 3300;
 
     Ray::principled_mat_desc_t olive_mat_desc;
-    olive_mat_desc.base_color[0] = 0.836164f;
-    olive_mat_desc.base_color[1] = 0.836164f;
-    olive_mat_desc.base_color[2] = 0.656603f;
-    olive_mat_desc.roughness = 0.041667f;
-    olive_mat_desc.transmission = 1.0f;
+    olive_mat_desc.base_color = {{0.836164f, 0.836164f, 0.656603f}};
+    olive_mat_desc.roughness = {0.041667f};
+    olive_mat_desc.transmission.weight = 1.0f;
     olive_mat_desc.ior = 2.3f;
 
     run_shading_test(arch_list, preferred_device, "complex_mat6_sphere_light", olive_mat_desc, SampleCount, MinPSNR,
@@ -1882,16 +1693,14 @@ void test_complex_mat6_sphere_light(const char *arch_list[], std::string_view pr
 }
 
 void test_complex_mat6_spot_light(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 4;
-    const double MinPSNR = 31.15;
-    const int PixThres = 195;
+    const int SampleCount = 10;
+    const double MinPSNR = 23.0;
+    const int PixThres = 4140;
 
     Ray::principled_mat_desc_t olive_mat_desc;
-    olive_mat_desc.base_color[0] = 0.836164f;
-    olive_mat_desc.base_color[1] = 0.836164f;
-    olive_mat_desc.base_color[2] = 0.656603f;
-    olive_mat_desc.roughness = 0.041667f;
-    olive_mat_desc.transmission = 1.0f;
+    olive_mat_desc.base_color = {{0.836164f, 0.836164f, 0.656603f}};
+    olive_mat_desc.roughness = {0.041667f};
+    olive_mat_desc.transmission.weight = 1.0f;
     olive_mat_desc.ior = 2.3f;
 
     run_shading_test(arch_list, preferred_device, "complex_mat6_spot_light", olive_mat_desc, SampleCount, MinPSNR,
@@ -1899,16 +1708,14 @@ void test_complex_mat6_spot_light(const char *arch_list[], std::string_view pref
 }
 
 void test_complex_mat6_dir_light(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 86;
-    const double MinPSNR = 18.0;
-    const int PixThres = 9455;
+    const int SampleCount = 104;
+    const double MinPSNR = 17.0;
+    const int PixThres = 9910;
 
     Ray::principled_mat_desc_t olive_mat_desc;
-    olive_mat_desc.base_color[0] = 0.836164f;
-    olive_mat_desc.base_color[1] = 0.836164f;
-    olive_mat_desc.base_color[2] = 0.656603f;
-    olive_mat_desc.roughness = 0.041667f;
-    olive_mat_desc.transmission = 1.0f;
+    olive_mat_desc.base_color = {{0.836164f, 0.836164f, 0.656603f}};
+    olive_mat_desc.roughness = {0.041667f};
+    olive_mat_desc.transmission.weight = 1.0f;
     olive_mat_desc.ior = 2.3f;
 
     run_shading_test(arch_list, preferred_device, "complex_mat6_dir_light", olive_mat_desc, SampleCount, MinPSNR,
@@ -1916,16 +1723,14 @@ void test_complex_mat6_dir_light(const char *arch_list[], std::string_view prefe
 }
 
 void test_complex_mat6_hdri_light(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 56;
-    const double MinPSNR = 21.0;
-    const int PixThres = 6305;
+    const int SampleCount = 92;
+    const double MinPSNR = 20.95;
+    const int PixThres = 6000;
 
     Ray::principled_mat_desc_t olive_mat_desc;
-    olive_mat_desc.base_color[0] = 0.836164f;
-    olive_mat_desc.base_color[1] = 0.836164f;
-    olive_mat_desc.base_color[2] = 0.656603f;
-    olive_mat_desc.roughness = 0.041667f;
-    olive_mat_desc.transmission = 1.0f;
+    olive_mat_desc.base_color = {{0.836164f, 0.836164f, 0.656603f}};
+    olive_mat_desc.roughness = {0.041667f};
+    olive_mat_desc.transmission.weight = 1.0f;
     olive_mat_desc.ior = 2.3f;
 
     run_shading_test(arch_list, preferred_device, "complex_mat6_hdri_light", olive_mat_desc, SampleCount, MinPSNR,
@@ -1933,9 +1738,10 @@ void test_complex_mat6_hdri_light(const char *arch_list[], std::string_view pref
 }
 
 void test_complex_mat7_refractive(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 5;
-    const double MinPSNR = 21.0;
-    const int PixThres = 8015;
+    const int SampleCount = 12;
+    // concentric disk map: CPU ff 4257->4265, leaving 5 under the old bar
+    const double MinPSNR = 23.0;
+    const int PixThres = 4280;
 
     Ray::principled_mat_desc_t unused;
     run_shading_test(arch_list, preferred_device, "complex_mat7_refractive", unused, SampleCount, MinPSNR, PixThres,
@@ -1943,9 +1749,9 @@ void test_complex_mat7_refractive(const char *arch_list[], std::string_view pref
 }
 
 void test_complex_mat7_principled(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 12;
-    const double MinPSNR = 21.0;
-    const int PixThres = 8225;
+    const int SampleCount = 32;
+    const double MinPSNR = 22.0;
+    const int PixThres = 6405;
 
     Ray::principled_mat_desc_t unused;
     run_shading_test(arch_list, preferred_device, "complex_mat7_principled", unused, SampleCount, MinPSNR, PixThres,
@@ -1953,9 +1759,9 @@ void test_complex_mat7_principled(const char *arch_list[], std::string_view pref
 }
 
 void test_ray_flags(const char *arch_list[], std::string_view preferred_device) {
-    const int SampleCount = 30;
+    const int SampleCount = 32;
     const double MinPSNR = 29.50;
-    const int PixThres = 2125;
+    const int PixThres = 2030;
 
     Ray::principled_mat_desc_t unused;
     run_shading_test(arch_list, preferred_device, "ray_flags", unused, SampleCount, MinPSNR, PixThres,

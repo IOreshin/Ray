@@ -1,4 +1,4 @@
-﻿#include "BufferVK.h"
+#include "BufferVK.h"
 
 #include <algorithm>
 #include <cassert>
@@ -7,8 +7,7 @@
 #include "../../Log.h"
 #include "ContextVK.h"
 
-namespace Ray {
-namespace Vk {
+namespace Ray::Vk {
 VkBufferUsageFlags GetVkBufferUsageFlags(const Context *ctx, const eBufType type) {
     VkBufferUsageFlags flags = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
@@ -52,8 +51,7 @@ VkMemoryPropertyFlags GetVkMemoryPropertyFlags(const eBufType type) {
 
 uint32_t FindMemoryType(uint32_t search_from, const VkPhysicalDeviceMemoryProperties *mem_properties,
                         uint32_t mem_type_bits, VkMemoryPropertyFlags desired_mem_flags, VkDeviceSize desired_size);
-} // namespace Vk
-} // namespace Ray
+} // namespace Ray::Vk
 
 int Ray::Vk::Buffer::g_GenCounter = 0;
 
@@ -168,7 +166,7 @@ void Ray::Vk::Buffer::Resize(const uint32_t new_size, const bool keep_content) {
     VkResult res = ctx_->api().vkCreateBuffer(ctx_->device(), &buf_create_info, nullptr, &new_buf);
     assert(res == VK_SUCCESS && "Failed to create vertex buffer!");
 
-#ifdef ENABLE_GPU_DEBUG
+#ifdef RAY_ENABLE_GPU_DEBUG
     VkDebugUtilsObjectNameInfoEXT name_info = {VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT};
     name_info.objectType = VK_OBJECT_TYPE_BUFFER;
     name_info.objectHandle = uint64_t(new_buf);

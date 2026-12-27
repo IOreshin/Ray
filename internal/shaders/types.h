@@ -30,10 +30,9 @@ const uint TEX_SRGB_BIT = (1u << 24);           // 0b00000001
 const uint TEX_RECONSTRUCT_Z_BIT = (2u << 24);  // 0b00000010
 const uint TEX_YCOCG_BIT = (4u << 24);          // 0b00000100
 
-const uint TEXTURES_SAMPLER_SLOT = 22;
-const uint TEXTURES_SIZE_SLOT = 23;
-const uint TEXTURES_BUF_SLOT = 24;
-const uint TEXTURE_ATLASES_SLOT = 25;
+const uint TEXTURES_SAMPLER_SLOT = 29;
+const uint TEXTURES_BUF_SLOT = 31;
+const uint TEXTURE_ATLASES_SLOT = 32;
 
 const int FILTER_BOX = 0;
 const int FILTER_GAUSSIAN = 1;
@@ -46,6 +45,7 @@ struct ray_data_t {
 	float c[3];
     float ior[4];
 	float cone_width, cone_spread;
+    float fw[3];
 	uint xy;
     uint depth;
 };
@@ -87,6 +87,20 @@ struct bvh2_node_t {
     uvec4 child;    // x - left child, y - right child
 };
 
+// Layout mirror of Ray::cwbvh_node_t (see Core.h, 80 B): the shader reads bbox_min,
+// ch_bbox_min/max, ch_exp, child_base_imask, prim_base and meta4_*. Child slots are addressed
+// implicitly and leaf payloads come from g_leaf_prims - there is no child[] and no node bbox_max.
+struct cwbvh_node_t {
+    float bbox_min[3];
+    uint ch_bbox_min[3][2]; // per axis, 8 quantized bytes packed as 2 uints
+    uint ch_bbox_max[3][2];
+    uint ch_exp;           // 4 packed int8 quantization-step exponents
+    uint child_base_imask; // low 24 bits child_base, high 8 bits internal-child slot mask
+    uint prim_base;        // meta4 leaf payload base
+    uint meta4_0;          // meta4 bytes for slots 0..3
+    uint meta4_1;          // meta4 bytes for slots 4..7
+};
+
 struct light_bvh_node_t {
     float bbox_min[3];
     uint left_child;
@@ -110,14 +124,17 @@ struct light_wbvh_node_t {
 
 struct light_cwbvh_node_t {
     float bbox_min[3];
-    float bbox_max[3];
-    uint ch_bitmask[2];
     uint ch_bbox_min[3][2];
     uint ch_bbox_max[3][2];
-    uint child[8];
-    float flux[8];
-    uint axis[8];
-    uint cos_omega_ne[8];
+    uint ch_exp;
+    uint child_base_imask;
+    uint prim_base;
+    uint meta4_0;
+    uint meta4_1;
+    uint ch_bitmask[2];   // 8 bytes packed as 2 uints - child light-type filter, not validity
+    uint flux[2];         // 8 bytes packed as 2 uints - fraction of the parent's flux, cube-coded
+    uint axis[4];         // 8 packed (x, y) 8-bit snorm octahedral pairs
+    uint cos_omega_ne[4]; // 8 packed (cos omega_n, cos omega_e) 8-bit snorm pairs
 };
 
 struct vertex_t {
@@ -130,6 +147,7 @@ struct mesh_t {
     uint tris_index, tris_block, tris_count;
     uint vert_index, vert_block, vert_count;
     uint vert_data_index, vert_data_block;
+    uint leaf_prims_index, leaf_prims_block;
 };
 
 struct mesh_instance_t {
@@ -193,14 +211,17 @@ struct material_t {
     uint flags;
     uint type;
     float tangent_rotation_or_strength;
-    uint roughness_and_anisotropic;
+    uint roughness_and_anisotropic;             // roughness_unorm | anisotropic_unorm
     float ior;
-    uint sheen_and_sheen_tint;
-    uint tint_and_metallic;
-    uint transmission_and_transmission_roughness;
-    uint specular_and_specular_tint;
-    uint clearcoat_and_clearcoat_roughness;
-    uint normal_map_strength_unorm;
+    uint diffuse_and_sheen;                     // diffuse_roughness_unorm | sheen_unorm
+    uint sheen_roughness_and_sheen_tint0;       // sheen_roughness_unorm | sheen_tint_unorm[0]
+    uint sheen_tint12;                          // sheen_tint_unorm[1] | sheen_tint_unorm[2]
+    uint metallic_and_transmission;             // metallic_unorm | transmission_unorm
+    uint ior_level_and_specular_tint0;          // ior_level_unorm | specular_tint_unorm[0]
+    uint specular_tint12;                       // specular_tint_unorm[1] | specular_tint_unorm[2]
+    uint coat_weight_and_coat_roughness;        // coat_weight_unorm | coat_roughness_unorm
+    uint normal_map_strength_unorm;             // normal_map_strength_unorm | (padding)
+    float coat_ior;
 };
 
 struct atlas_texture_t {
@@ -212,10 +233,6 @@ struct atlas_texture_t {
 
 struct ray_chunk_t {
     uint hash, base, size;
-};
-
-struct ray_hash_t {
-    uint hash, index;
 };
 
 struct cache_voxel_t {
@@ -270,6 +287,7 @@ struct atmosphere_params_t {
     float _unused2;
     //
     vec4 moon_dir;
+    vec4 moon_albedo;
     vec4 rayleigh_scattering;
     vec4 mie_scattering;
     vec4 mie_extinction;

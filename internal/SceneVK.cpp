@@ -149,25 +149,17 @@ void Ray::Vk::Scene::GenerateTextureMips_nolock() {
         atlas_textures_.Set(info.texture_index, t);
     }
 
-    log_->Info("Ray: Atlasses are (RGBA[%i], RGB[%i], RG[%i], R[%i], BC3[%i], BC4[%i], BC5[%i])",
+    log_->Info("Ray: Atlasses are (RGBA[%i], RGB[%i], RG[%i], R[%i], BC1[%i], BC3[%i], BC4[%i], BC5[%i], ASTC[%i])",
                tex_atlases_[0].page_count(), tex_atlases_[1].page_count(), tex_atlases_[2].page_count(),
                tex_atlases_[3].page_count(), tex_atlases_[4].page_count(), tex_atlases_[5].page_count(),
-               tex_atlases_[6].page_count());
+               tex_atlases_[6].page_count(), tex_atlases_[7].page_count(), tex_atlases_[8].page_count());
 }
 
-void Ray::Vk::Scene::PrepareBindlessTextures_nolock() {
+bool Ray::Vk::Scene::InitBindlessArray_nolock() {
     assert(bindless_textures_.capacity() <= ctx_->max_sampled_images());
 
     DescrSizes descr_sizes;
     descr_sizes.img_count = ctx_->max_sampled_images();
-
-    { // Init shared sampler
-        SamplingParams params;
-        params.filter = eFilter::Nearest;
-        params.wrap = eWrap::Repeat;
-
-        bindless_tex_data_.shared_sampler.Init(ctx_, params);
-    }
 
     const bool bres = bindless_tex_data_.descr_pool.Init(descr_sizes, 2 /* sets_count */);
     if (!bres) {
@@ -229,69 +221,69 @@ void Ray::Vk::Scene::PrepareBindlessTextures_nolock() {
     bindless_tex_data_.descr_pool.Reset();
     bindless_tex_data_.descr_set = bindless_tex_data_.descr_pool.Alloc(bindless_tex_data_.descr_layout);
     bindless_tex_data_.rt_descr_set = bindless_tex_data_.descr_pool.Alloc(bindless_tex_data_.rt_descr_layout);
+    return true;
+}
 
-    bindless_tex_data_.tex_sizes = Buffer{"Texture sizes", ctx_, eBufType::Storage,
-                                          uint32_t(std::max(1u, bindless_textures_.capacity()) * sizeof(uint32_t))};
-    Buffer tex_sizes_stage = Buffer{"Texture sizes Stage", ctx_, eBufType::Upload,
-                                    uint32_t(std::max(1u, bindless_textures_.capacity()) * sizeof(uint32_t))};
+void Ray::Vk::Scene::TransitionBindlessTextures_nolock() {
+    std::vector<TransitionInfo> img_transitions;
+    img_transitions.reserve(bindless_textures_.size());
 
-    { // Transition resources
-        std::vector<TransitionInfo> img_transitions;
-        img_transitions.reserve(bindless_textures_.size());
-
-        for (const auto &tex : bindless_textures_) {
-            img_transitions.emplace_back(&tex, eResState::ShaderResource);
-        }
-
-        CommandBuffer cmd_buf = BegSingleTimeCommands(ctx_->api(), ctx_->device(), ctx_->temp_command_pool());
-        TransitionResourceStates(cmd_buf, AllStages, AllStages, img_transitions);
-        EndSingleTimeCommands(ctx_->api(), ctx_->device(), ctx_->graphics_queue(), cmd_buf, ctx_->temp_command_pool());
+    for (const auto &tex : bindless_textures_) {
+        img_transitions.emplace_back(&tex, eResState::ShaderResource);
     }
-
-    uint32_t *p_tex_sizes = reinterpret_cast<uint32_t *>(tex_sizes_stage.Map());
-    memset(p_tex_sizes, 0, bindless_tex_data_.tex_sizes.size());
-
-    for (auto it = bindless_textures_.begin(); it != bindless_textures_.end(); ++it) {
-        const Image &tex = bindless_textures_[it.index()];
-
-        { // Update descriptor
-            VkDescriptorImageInfo img_info = tex.vk_desc_image_info();
-
-            VkWriteDescriptorSet descr_write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            descr_write.dstSet = bindless_tex_data_.descr_set;
-            descr_write.dstBinding = 0;
-            descr_write.dstArrayElement = it.index();
-            descr_write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-            descr_write.descriptorCount = 1;
-            descr_write.pBufferInfo = nullptr;
-            descr_write.pImageInfo = &img_info;
-            descr_write.pTexelBufferView = nullptr;
-            descr_write.pNext = nullptr;
-
-            ctx_->api().vkUpdateDescriptorSets(ctx_->device(), 1, &descr_write, 0, nullptr);
-
-            descr_write.dstSet = bindless_tex_data_.rt_descr_set;
-
-            ctx_->api().vkUpdateDescriptorSets(ctx_->device(), 1, &descr_write, 0, nullptr);
-        }
-
-        p_tex_sizes[it.index()] = (uint32_t(tex.params.w) << 16) | tex.params.h;
-    }
-
-    tex_sizes_stage.Unmap();
 
     CommandBuffer cmd_buf = BegSingleTimeCommands(ctx_->api(), ctx_->device(), ctx_->temp_command_pool());
-    CopyBufferToBuffer(tex_sizes_stage, 0, bindless_tex_data_.tex_sizes, 0, bindless_tex_data_.tex_sizes.size(),
-                       cmd_buf);
-
-    TransitionInfo trans(&bindless_tex_data_.tex_sizes, eResState::ShaderResource);
-    TransitionResourceStates(cmd_buf, AllStages, AllStages, {&trans, 1});
-
+    TransitionResourceStates(cmd_buf, AllStages, AllStages, img_transitions);
     EndSingleTimeCommands(ctx_->api(), ctx_->device(), ctx_->graphics_queue(), cmd_buf, ctx_->temp_command_pool());
 }
 
+void Ray::Vk::Scene::SetBindlessTextureSlot_nolock(const uint32_t index, const Image &tex) {
+    VkDescriptorImageInfo img_info = tex.vk_desc_image_info();
+
+    VkWriteDescriptorSet descr_write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    descr_write.dstSet = bindless_tex_data_.descr_set;
+    descr_write.dstBinding = 0;
+    descr_write.dstArrayElement = index;
+    descr_write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    descr_write.descriptorCount = 1;
+    descr_write.pBufferInfo = nullptr;
+    descr_write.pImageInfo = &img_info;
+    descr_write.pTexelBufferView = nullptr;
+    descr_write.pNext = nullptr;
+
+    ctx_->api().vkUpdateDescriptorSets(ctx_->device(), 1, &descr_write, 0, nullptr);
+
+    descr_write.dstSet = bindless_tex_data_.rt_descr_set;
+
+    ctx_->api().vkUpdateDescriptorSets(ctx_->device(), 1, &descr_write, 0, nullptr);
+}
+
+void Ray::Vk::Scene::ClearBindlessTextureSlot_nolock(const uint32_t index) {
+    if (!bindless_tex_data_.descr_set) {
+        return;
+    }
+
+    VkDescriptorImageInfo null_info = {};
+    null_info.imageView = VK_NULL_HANDLE;
+    null_info.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkWriteDescriptorSet descr_write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    descr_write.dstBinding = 0;
+    descr_write.dstArrayElement = index;
+    descr_write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    descr_write.descriptorCount = 1;
+    descr_write.pImageInfo = &null_info;
+
+    descr_write.dstSet = bindless_tex_data_.descr_set;
+    ctx_->api().vkUpdateDescriptorSets(ctx_->device(), 1, &descr_write, 0, nullptr);
+
+    descr_write.dstSet = bindless_tex_data_.rt_descr_set;
+    ctx_->api().vkUpdateDescriptorSets(ctx_->device(), 1, &descr_write, 0, nullptr);
+}
+
 std::pair<uint32_t, uint32_t> Ray::Vk::Scene::Build_HWRT_BLAS_nolock(const uint32_t vert_index,
-                                                                     const uint32_t vert_count) {
+                                                                     const uint32_t vert_count,
+                                                                     const eBVHBuildQuality quality) {
     VkAccelerationStructureGeometryTrianglesDataKHR tri_data = {
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
     tri_data.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
@@ -334,8 +326,10 @@ std::pair<uint32_t, uint32_t> Ray::Vk::Scene::Build_HWRT_BLAS_nolock(const uint3
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     build_info.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
     build_info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-    build_info.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
-                       VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR;
+    build_info.flags =
+        VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR |
+        (quality == eBVHBuildQuality::FastBuild ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+                                                : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR);
     build_info.geometryCount = uint32_t(geometries.size());
     build_info.pGeometries = geometries.cdata();
 
@@ -349,8 +343,6 @@ std::pair<uint32_t, uint32_t> Ray::Vk::Scene::Build_HWRT_BLAS_nolock(const uint3
     const uint32_t needed_build_scratch_size = uint32_t(size_info.buildScratchSize);
     const uint32_t needed_total_acc_struct_size =
         uint32_t(round_up(int(size_info.accelerationStructureSize), AccStructAlignment));
-
-    const std::pair<uint32_t, uint32_t> blas_index = rt_mesh_blases_.Allocate(1);
 
     //
     // Allocate memory
@@ -442,6 +434,10 @@ std::pair<uint32_t, uint32_t> Ray::Vk::Scene::Build_HWRT_BLAS_nolock(const uint3
         assert(mem_alloc.offset != 0xffffffff);
     }
 
+    // Reserve the slot only after the failure returns above - a failed build must not leak a
+    // SparseStorage slot; its sentinel node_index would poison RemoveMesh_nolock's Erase.
+    const std::pair<uint32_t, uint32_t> blas_index = rt_mesh_blases_.Allocate(1);
+
     rt_mesh_blases_[blas_index.first].mem_alloc = mem_alloc;
 
     { // Submit compaction commands
@@ -494,10 +490,25 @@ void Ray::Vk::Scene::Rebuild_HWRT_TLAS_nolock() {
 
     std::vector<RTGeoInstance> geo_instances;
     std::vector<VkAccelerationStructureInstanceKHR> tlas_instances;
+    // The RT AS TLAS leaves tlas_root_ empty, but the ray-sort hash still needs the root bbox
+    float bmin[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, bmax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
 
     for (auto it = mesh_instances_.cbegin(); it != mesh_instances_.cend(); ++it) {
         const mesh_instance_t &instance = *it;
         const mesh_t &m = meshes_[instance.mesh_index];
+
+        // AddMesh stores the BLAS sentinel node_index unconditionally when the build failed
+        if (m.node_index == 0xffffffff || rt_mesh_blases_[m.node_index].acc.vk_handle() == VK_NULL_HANDLE) {
+            log_->Error("Skipping TLAS instance with failed BLAS build");
+            continue;
+        }
+
+        float mi_min[3], mi_max[3];
+        TransformBoundingBox(m.bbox_min, m.bbox_max, instance.xform, mi_min, mi_max);
+        for (int i = 0; i < 3; ++i) {
+            bmin[i] = std::min(bmin[i], mi_min[i]);
+            bmax[i] = std::max(bmax[i], mi_max[i]);
+        }
 
         auto &blas = rt_mesh_blases_[m.node_index];
         blas.geo_index = uint32_t(geo_instances.size());
@@ -525,6 +536,11 @@ void Ray::Vk::Scene::Rebuild_HWRT_TLAS_nolock() {
             geo.material_index = 0; // grp.mat.index();
             geo.flags = 0;
         }
+    }
+
+    for (int i = 0; i < 3; ++i) {
+        tlas_root_node_.bbox_min[i] = bmin[i] == FLT_MAX ? 0.0f : bmin[i];
+        tlas_root_node_.bbox_max[i] = bmax[i] == -FLT_MAX ? 0.0f : bmax[i];
     }
 
     if (geo_instances.empty()) {

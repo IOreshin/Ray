@@ -213,7 +213,7 @@ int Ray::Dx::ImageAtlas::Allocate(const int _res[2], int pos[2]) {
 }
 
 bool Ray::Dx::ImageAtlas::Free(const int page, const int pos[2]) {
-    if (page < 0 || page > int(splitters_.size())) {
+    if (page < 0 || page >= int(splitters_.size())) {
         return false;
     }
     // TODO: fill with black in debug
@@ -273,7 +273,7 @@ bool Ray::Dx::ImageAtlas::Resize(const int pages_count) {
             throw std::runtime_error("Failed to create resource");
         }
 
-#ifdef ENABLE_GPU_DEBUG
+#ifdef RAY_ENABLE_GPU_DEBUG
         std::wstring temp_str(name_.begin(), name_.end());
         new_img->SetName(temp_str.c_str());
 #endif

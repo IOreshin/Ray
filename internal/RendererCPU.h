@@ -5,6 +5,7 @@
 #include <functional>
 #include <mutex>
 #include <random>
+#include <type_traits>
 
 #include "../Log.h"
 #include "../RendererBase.h"
@@ -32,6 +33,11 @@ class SIMDPolicy {
     using ShadowRayType = Ref::shadow_ray_t;
     using HitDataType = Ref::hit_data_t;
     using RayHashType = uint32_t;
+    using tensor_t = float;     // the reference renderer keeps fp32 UNet tensors
+    using unet_w_t = float;     // REF conv: fp32 weights/biases (no asm kernels)
+    using unet_stage_t = float; // pass 0/13 staging buffer element type (always fp32 for REF)
+
+    static constexpr int ray_lanes = 1; // one ray per shade slot (SIMD policies use the packet width)
 
   protected:
     static force_inline eRendererType type() { return eRendererType::Reference; }
@@ -80,53 +86,76 @@ class SIMDPolicy {
                              textures, img_w, out_color);
     }
 
-    static force_inline int SortRays_CPU(Span<ray_data_t> rays, const float root_min[3], const float cell_size[3],
-                                         uint32_t *hash_values, uint32_t *scan_values, ray_chunk_t *chunks,
-                                         ray_chunk_t *chunks_temp) {
+    static force_inline int GatherRays(Span<const ray_data_t> rays, const uint32_t perm[], Span<ray_data_t> out_rays) {
+        return Ref::GatherRays(rays, perm, out_rays);
+    }
+
+    static force_inline int GatherHits(Span<const hit_data_t> inters, const uint32_t perm[],
+                                       Span<hit_data_t> out_inters) {
+        return Ref::GatherHits(inters, perm, out_inters);
+    }
+
+    static force_inline void ComputeHitBuckets(Span<const hit_data_t> inters, Span<const ray_data_t> rays,
+                                               eSpatialCacheMode cache_mode, const scene_data_t &sc,
+                                               const Cpu::TexStorageBase *const textures[], const uint32_t rand_seq[],
+                                               const uint32_t rand_seed, const int iteration, uint32_t out_keys[],
+                                               float out_mix_weights[], uint32_t out_hist[], const uint32_t key_space) {
+        Ref::ComputeHitBuckets(inters, rays, cache_mode, sc, textures, rand_seq, rand_seed, iteration,
+                               {out_keys, uint32_t(rays.size())}, {out_mix_weights, uint32_t(rays.size())}, out_hist,
+                               key_space);
+    }
+
+    static force_inline int SortRays_CPU(Span<const ray_data_t> rays, const float root_min[3], const float cell_size[3],
+                                         uint32_t hash_values[], uint32_t scan_values[], ray_chunk_t chunks[],
+                                         ray_chunk_t chunks_temp[]) {
         return Ref::SortRays_CPU(rays, root_min, cell_size, hash_values, scan_values, chunks, chunks_temp);
     }
 
-    static force_inline void ShadePrimary(const pass_settings_t &ps, Span<const hit_data_t> inters,
-                                          Span<const ray_data_t> rays, const uint32_t rand_seq[],
-                                          const uint32_t rand_seed, const int iteration,
-                                          const eSpatialCacheMode cache_mode, const scene_data_t &sc,
-                                          const Cpu::TexStorageBase *const textures[], ray_data_t *out_secondary_rays,
-                                          int *out_secondary_rays_count, shadow_ray_t *out_shadow_rays,
-                                          int *out_shadow_rays_count, uint32_t *out_def_sky, int *out_def_sky_count,
-                                          int img_w, float mix_factor, color_rgba_t *out_color,
-                                          color_rgba_t *out_base_color, color_rgba_t *out_depth_normal) {
-        Ref::ShadePrimary(ps, inters, rays, rand_seq, rand_seed, iteration, cache_mode, sc, textures,
-                          out_secondary_rays, out_secondary_rays_count, out_shadow_rays, out_shadow_rays_count,
-                          out_def_sky, out_def_sky_count, img_w, mix_factor, out_color, out_base_color,
-                          out_depth_normal);
+    static force_inline int SortRays_GPU(Span<const ray_data_t> rays, const float root_min[3], const float cell_size[3],
+                                         uint32_t hash_values[], int head_flags[], uint32_t scan_values[],
+                                         ray_chunk_t chunks[], ray_chunk_t chunks_temp[], uint32_t skeleton[]) {
+        return Ref::SortRays_GPU(rays, root_min, cell_size, hash_values, head_flags, scan_values, chunks, chunks_temp,
+                                 skeleton);
+    }
+
+    static force_inline void
+    ShadePrimary(const pass_settings_t &ps, Span<const hit_data_t> inters, Span<const ray_data_t> rays, int bucket,
+                 Span<const uint32_t> mat_indices, Span<const float> mix_weights, const uint32_t rand_seq[],
+                 const uint32_t rand_seed, const int iteration, const eSpatialCacheMode cache_mode,
+                 const scene_data_t &sc, const Cpu::TexStorageBase *const textures[], ray_data_t *out_secondary_rays,
+                 int *out_secondary_rays_count, shadow_ray_t *out_shadow_rays, int *out_shadow_rays_count, int img_w,
+                 float mix_factor, color_rgba_t *out_color, color_rgba_t *out_base_color,
+                 color_rgba_t *out_depth_normal) {
+        Ref::ShadePrimary(ps, inters, rays, bucket, mat_indices, mix_weights, rand_seq, rand_seed, iteration,
+                          cache_mode, sc, textures, out_secondary_rays, out_secondary_rays_count, out_shadow_rays,
+                          out_shadow_rays_count, img_w, mix_factor, out_color, out_base_color, out_depth_normal);
     }
 
     static force_inline void ShadeSecondary(const pass_settings_t &ps, const float clamp_direct,
-                                            Span<const hit_data_t> inters, Span<const ray_data_t> rays,
+                                            Span<const hit_data_t> inters, Span<const ray_data_t> rays, int bucket,
+                                            Span<const uint32_t> mat_indices, Span<const float> mix_weights,
                                             const uint32_t rand_seq[], const uint32_t rand_seed, const int iteration,
                                             const eSpatialCacheMode cache_mode, const scene_data_t &sc,
                                             const Cpu::TexStorageBase *const textures[], ray_data_t *out_secondary_rays,
                                             int *out_secondary_rays_count, shadow_ray_t *out_shadow_rays,
-                                            int *out_shadow_rays_count, uint32_t *out_def_sky, int *out_def_sky_count,
-                                            int img_w, color_rgba_t *out_color, color_rgba_t *out_base_color,
-                                            color_rgba_t *out_depth_normal) {
-        Ref::ShadeSecondary(ps, clamp_direct, inters, rays, rand_seq, rand_seed, iteration, cache_mode, sc, textures,
-                            out_secondary_rays, out_secondary_rays_count, out_shadow_rays, out_shadow_rays_count,
-                            out_def_sky, out_def_sky_count, img_w, out_color, out_base_color, out_depth_normal);
+                                            int *out_shadow_rays_count, int img_w, color_rgba_t *out_color,
+                                            color_rgba_t *out_base_color, color_rgba_t *out_depth_normal) {
+        Ref::ShadeSecondary(ps, clamp_direct, inters, rays, bucket, mat_indices, mix_weights, rand_seq, rand_seed,
+                            iteration, cache_mode, sc, textures, out_secondary_rays, out_secondary_rays_count,
+                            out_shadow_rays, out_shadow_rays_count, img_w, out_color, out_base_color, out_depth_normal);
     }
 
     static force_inline void ShadeSkyPrimary(const pass_settings_t &ps, Span<const hit_data_t> inters,
-                                             Span<const ray_data_t> rays, Span<const uint32_t> ray_indices,
-                                             const scene_data_t &sc, const int iteration, const int img_w,
-                                             color_rgba_t *out_color) {
-        Ref::ShadeSkyPrimary(ps, inters, rays, ray_indices, sc, iteration, img_w, out_color);
+                                             Span<const ray_data_t> rays, const scene_data_t &sc, const int iteration,
+                                             const int img_w, color_rgba_t *out_color) {
+        Ref::ShadeSkyPrimary(ps, inters, rays, sc, iteration, img_w, out_color);
     }
 
     static force_inline void ShadeSkySecondary(const pass_settings_t &ps, const float clamp_direct,
                                                Span<const hit_data_t> inters, Span<const ray_data_t> rays,
-                                               Span<const uint32_t> ray_indices, const scene_data_t &sc,
-                                               const int iteration, const int img_w, color_rgba_t *out_color) {
-        Ref::ShadeSkySecondary(ps, clamp_direct, inters, rays, ray_indices, sc, iteration, img_w, out_color);
+                                               const scene_data_t &sc, const int iteration, const int img_w,
+                                               color_rgba_t *out_color) {
+        Ref::ShadeSkySecondary(ps, clamp_direct, inters, rays, sc, iteration, img_w, out_color);
     }
 
     static force_inline void SpatialCacheUpdate(const cache_grid_params_t &params, Span<const hit_data_t> inters,
@@ -193,7 +222,7 @@ namespace Cpu {
 template <typename SIMDPolicy> class Renderer : public RendererBase, private SIMDPolicy {
     ILog *log_;
 
-    bool use_tex_compression_, use_spatial_cache_;
+    bool use_tex_compression_, use_spatial_cache_, sort_rays_gpu_;
     aligned_vector<color_rgba_t, 16> full_buf_, half_buf_, base_color_buf_, depth_normals_buf_, temp_buf_, final_buf_,
         raw_filtered_buf_;
     std::vector<uint16_t> required_samples_;
@@ -201,6 +230,7 @@ template <typename SIMDPolicy> class Renderer : public RendererBase, private SIM
     std::mutex mtx_;
 
     stats_t stats_ = {0};
+    unsigned long long denoise_span_start_us_ = ~0ull, denoise_span_end_us_ = 0;
     int w_ = 0, h_ = 0;
 
     ePixelFilter filter_table_filter_ = ePixelFilter(-1);
@@ -214,28 +244,147 @@ template <typename SIMDPolicy> class Renderer : public RendererBase, private SIM
     std::vector<cache_data_t> temp_cache_data_;
 
     aligned_vector<float, 64> unet_weights_;
+    aligned_vector<uint16_t, 64> unet_weights16_; // f16 conv consumers (NEON asm kernels or C++ f16 kernels)
     unet_weight_offsets_t unet_offsets_;
     bool unet_alias_memory_ = true;
-    aligned_vector<float, 64> unet_tensors_heap_;
+    using tensor_t = typename SIMDPolicy::tensor_t; // fp32 or fp16 per policy (SIMDPolicyBase::tensor_t)
+    using unet_w_t = typename SIMDPolicy::unet_w_t; // conv weights+biases element type
+    aligned_vector<tensor_t, 64> unet_tensors_heap_;
     struct {
-        float *encConv0 = nullptr;
-        float *pool1 = nullptr;
-        float *pool2 = nullptr;
-        float *pool3 = nullptr;
-        float *pool4 = nullptr;
-        float *enc_conv5a = nullptr;
-        float *upsample4 = nullptr;
-        float *dec_conv4a = nullptr;
-        float *upsample3 = nullptr;
-        float *dec_conv3a = nullptr;
-        float *upsample2 = nullptr;
-        float *dec_conv2a = nullptr;
-        float *upsample1 = nullptr;
-        float *dec_conv1a = nullptr;
-        float *dec_conv1b = nullptr;
+        tensor_t *encConv0 = nullptr;
+        tensor_t *pool1 = nullptr;
+        tensor_t *pool2 = nullptr;
+        tensor_t *pool3 = nullptr;
+        tensor_t *pool4 = nullptr;
+        tensor_t *enc_conv5a = nullptr;
+        tensor_t *upsample4 = nullptr;
+        tensor_t *dec_conv4a = nullptr;
+        tensor_t *upsample3 = nullptr;
+        tensor_t *dec_conv3a = nullptr;
+        tensor_t *upsample2 = nullptr;
+        tensor_t *dec_conv2a = nullptr;
+        tensor_t *upsample1 = nullptr;
+        tensor_t *dec_conv1a = nullptr;
+        tensor_t *dec_conv1b = nullptr;
     } unet_tensors_;
-    SmallVector<int, 2> unet_alias_dependencies_[UNetFilterPasses];
+    SmallVector<int, 16> unet_alias_dependencies_[UNetFilterPasses];
     void UpdateUNetFilterMemory();
+
+    // The CPU run-compression sort is the default; the GPU head-flag form also needs lane-sized scratch
+    template <typename PD>
+    void SortSecondaryRays(PD &p, Span<const typename SIMDPolicy::RayDataType> rays, const float root_min[3],
+                           const float cell_size[3]) const {
+        if (sort_rays_gpu_) {
+            // head_flags/skeleton are one entry per ray lane: the bound scan_values/chunks are already sized to
+            p.head_flags.resize(p.scan_values.size());
+            p.skeleton.resize(p.scan_values.size());
+            SIMDPolicy::SortRays_GPU(rays, root_min, cell_size, &p.hash_values[0], &p.head_flags[0], &p.scan_values[0],
+                                     &p.chunks[0], &p.chunks_temp[0], &p.skeleton[0]);
+        } else {
+            SIMDPolicy::SortRays_CPU(rays, root_min, cell_size, &p.hash_values[0], &p.scan_values[0], &p.chunks[0],
+                                     &p.chunks_temp[0]);
+        }
+    }
+
+    // Bucket keys + fetch order per (bucket, key) cell, padded to whole ray packets: pad slots fetch the
+    // neutral packet appended here. offsets[] and the return value are in packets, like the shade's spans.
+    template <typename PD>
+    uint32_t BuildBuckets(PD &p, aligned_vector<typename SIMDPolicy::RayDataType> &rays,
+                          aligned_vector<typename SIMDPolicy::HitDataType> &inters, const scene_data_t &sc,
+                          uint32_t active_pkts, eSpatialCacheMode cache_mode, const uint32_t rand_seq[],
+                          const uint32_t rand_seed, const int iteration, const Cpu::TexStorageBase *const textures[],
+                          uint32_t offsets[NUM_SHADING_BUCKETS + 1]) {
+        constexpr uint32_t lanes = uint32_t(SIMDPolicy::ray_lanes);
+        // One neutral pad slot right behind the active run: the padded run's length is only known after the
+        // key pass, so the scratch grows again below.
+        const uint32_t pad_slot = active_pkts;
+        if (rays.size() < pad_slot + 1) {
+            rays.resize(pad_slot + 1);
+        }
+        if (inters.size() < pad_slot + 1) {
+            inters.resize(pad_slot + 1);
+        }
+        // mask 0 shades nothing; keyed as a miss (v < 0) with a unit direction so the sky-simple body takes
+        // its env path and a material body returns before the material walk instead of shading a fake hit.
+        rays[pad_slot] = typename SIMDPolicy::RayDataType{};
+        rays[pad_slot].d[2] = -1.0f;
+        inters[pad_slot] = typename SIMDPolicy::HitDataType{};
+        inters[pad_slot].v = -1.0f;
+        const uint32_t sentinel = pad_slot * lanes; // first lane of the shared pad slot
+
+        const uint32_t active_lanes = active_pkts * lanes;
+        // only the sentinel source is read outside the active range: every pad entry points at it
+        p.bucket_keys.resize(active_lanes + lanes);
+        std::fill(p.bucket_keys.begin() + active_lanes, p.bucket_keys.end(), 0u); // pad slots key as mat 0
+        p.bucket_key_mws.resize(active_lanes + lanes);
+        std::fill(p.bucket_key_mws.begin() + active_lanes, p.bucket_key_mws.end(), 1.0f);
+        // The (bucket, key) counter grid - key is a material index; the non-material buckets all key 0.
+        const uint32_t key_space = uint32_t(sc.material_buckets.size()) + 1;
+        assert(key_space <= (1u << 14) && "material keys must fit the 14-bit tri_materials packing");
+        p.bucket_hist.assign(NUM_SHADING_BUCKETS * key_space, 0u);
+        // Each non-empty grid cell is padded up to a whole packet, so the perm needs at most (lanes - 1)
+        // extra lanes per cell - a bound set by the scene's key count, not by the ray count.
+        p.bucket_perm.resize(active_lanes + (lanes - 1) * NUM_SHADING_BUCKETS * key_space);
+        // the counting pass only adds into the grid, like the GPU counter buffer
+        SIMDPolicy::ComputeHitBuckets({inters.data(), active_pkts}, {rays.data(), active_pkts}, cache_mode, sc,
+                                      textures, rand_seq, rand_seed, iteration, p.bucket_keys.data(),
+                                      p.bucket_key_mws.data(), p.bucket_hist.data(), key_space);
+        Ref::BuildBucketPermutation({p.bucket_keys.data(), active_lanes}, p.bucket_hist.data(), key_space,
+                                    {p.bucket_perm.data(), p.bucket_perm.size()}, offsets, lanes, sentinel);
+        for (int b = 0; b <= NUM_SHADING_BUCKETS; ++b) {
+            offsets[b] /= lanes; // perm stays lane-granular, the shade ranges are packet-granular
+        }
+        // the Update pass runs no deferred-sky range, so its key must never produce that bucket
+        assert(cache_mode != eSpatialCacheMode::Update ||
+               offsets[BUCKET_SKY_DEFERRED] == offsets[BUCKET_SKY_DEFERRED + 1]);
+        // the chain-aware key resolves Mix roots, so the Mix bucket must stay empty
+        assert(offsets[int(eShadingNode::Mix)] == offsets[int(eShadingNode::Mix) + 1]);
+
+        const uint32_t gathered_pkts = offsets[NUM_SHADING_BUCKETS];
+        // A padded run is longer than its source run and the sort stage gathers it back into these
+        // buffers, so the ray/hit scratch keeps the high-water mark of the runs any stage can produce.
+        if (rays.size() < gathered_pkts + 1) {
+            rays.resize(gathered_pkts + 1);
+        }
+        if (inters.size() < gathered_pkts + 1) {
+            inters.resize(gathered_pkts + 1);
+        }
+        // padded ranges hold a few more packets than the original run: keep the shade outputs sized for them
+        if (p.secondary_rays.size() < gathered_pkts) {
+            p.secondary_rays.resize(gathered_pkts);
+        }
+        if (p.shadow_rays.size() < gathered_pkts) {
+            p.shadow_rays.resize(gathered_pkts);
+        }
+        // the sort scratch is sized off the ray scratch and the primary rect: the sort writes one
+        // scan_values entry per lane of the (padded, so longer) run it sorts
+        if (p.scan_values.size() < rays.size() * lanes) {
+            p.scan_values.resize(rays.size() * lanes);
+            p.chunks.resize(rays.size() * lanes);
+            p.chunks_temp.resize(rays.size() * lanes);
+        }
+        if (p.hash_values.size() < rays.size()) {
+            p.hash_values.resize(rays.size());
+        }
+
+        p.gathered_rays.resize(gathered_pkts);
+        p.gathered_hits.resize(gathered_pkts);
+        // GatherRays stops at the first all-mask-off output packet: if a bucket range held a whole pad
+        // packet, the hit gather (no such early exit) would desync from the ray gather. See the pad-slot key.
+        [[maybe_unused]] const int ray_pkts = SIMDPolicy::GatherRays({rays.data(), rays.size()}, p.bucket_perm.data(),
+                                                                     {p.gathered_rays.data(), gathered_pkts});
+        assert(ray_pkts == int(gathered_pkts));
+        SIMDPolicy::GatherHits({inters.data(), inters.size()}, p.bucket_perm.data(),
+                               {p.gathered_hits.data(), gathered_pkts});
+        p.gathered_mat.resize(gathered_pkts * lanes);
+        p.gathered_mw.resize(gathered_pkts * lanes);
+        for (uint32_t j = 0, n = gathered_pkts * lanes; j < n; ++j) {
+            p.gathered_mat[j] = p.bucket_keys[p.bucket_perm[j]] & MATERIAL_INDEX_BITS;
+            p.gathered_mw[j] = p.bucket_key_mws[p.bucket_perm[j]];
+        }
+
+        return gathered_pkts;
+    }
 
   public:
     Renderer(const settings_t &s, ILog *log);
@@ -257,6 +406,8 @@ template <typename SIMDPolicy> class Renderer : public RendererBase, private SIM
             return {base_color_buf_.data(), w_};
         } else if (buf == eAUXBuffer::DepthNormals) {
             return color_data_rgba_t{depth_normals_buf_.data(), w_};
+        } else if (buf == eAUXBuffer::Variance) {
+            return color_data_rgba_t{temp_buf_.data(), w_};
         }
         return {};
     }
@@ -312,7 +463,11 @@ template <typename SIMDPolicy> class Renderer : public RendererBase, private SIM
                            const std::function<void(int, int, ParallelForFunction &&)> &parallel_for) override;
 
     void GetStats(stats_t &st) override { st = stats_; }
-    void ResetStats() override { stats_ = {0}; }
+    void ResetStats() override {
+        stats_ = {0};
+        denoise_span_start_us_ = ~0ull;
+        denoise_span_end_us_ = 0;
+    }
 
     unet_filter_properties_t
     InitUNetFilter(bool alias_memory,
@@ -324,8 +479,7 @@ using Renderer = Cpu::Renderer<Ref::SIMDPolicy>;
 }
 } // namespace Ray
 
-namespace Ray {
-namespace Cpu {
+namespace Ray::Cpu {
 template <typename SIMDPolicy> struct PassData {
     aligned_vector<typename SIMDPolicy::RayDataType> primary_rays;
     aligned_vector<typename SIMDPolicy::RayDataType> secondary_rays;
@@ -336,12 +490,21 @@ template <typename SIMDPolicy> struct PassData {
     aligned_vector<color_rgba_t, 16> variance_buf;
     aligned_vector<color_rgba_t, 16> filtered_variance_buf;
     aligned_vector<color_rgba_t, 16> feature_buf1, feature_buf2;
-    aligned_vector<float, 64> temp_data;
+    aligned_vector<typename SIMDPolicy::unet_stage_t, 64>
+        temp_data; // pass 0/13 UNet staging (float, or f16 in C++ f16 mode)
 
     aligned_vector<typename SIMDPolicy::RayHashType> hash_values;
     std::vector<int> head_flags;
     std::vector<uint32_t> scan_values;
-    std::vector<uint32_t> deferred_sky_indexes;
+
+    std::vector<uint32_t> bucket_keys; // (bucket << BUCKET_KEY_SHIFT) | material (or light) key
+    std::vector<uint32_t> bucket_hist; // (bucket * key_space + key) counter grid, the GPU counter-buffer twin
+    std::vector<uint32_t> bucket_perm; // fetch order inside a bucket: perm[dest] = source lane index
+    aligned_vector<typename SIMDPolicy::RayDataType> gathered_rays; // bucket-permuted shade input
+    aligned_vector<typename SIMDPolicy::HitDataType> gathered_hits;
+    aligned_vector<uint32_t, 64> gathered_mat; // material key per gathered lane (key pass, not the shade body)
+    std::vector<float> bucket_key_mws;         // chain weight per keyed lane (only Mix-rooted lanes resolve != 1)
+    aligned_vector<float, 64> gathered_mw;     // chain weight per gathered lane
 
     std::vector<ray_chunk_t> chunks, chunks_temp;
     std::vector<uint32_t> skeleton;
@@ -351,23 +514,186 @@ template <typename SIMDPolicy> PassData<SIMDPolicy> &get_per_thread_pass_data() 
     static thread_local PassData<SIMDPolicy> per_thread_pass_data;
     return per_thread_pass_data;
 }
-} // namespace Cpu
-} // namespace Ray
+
+} // namespace Ray::Cpu
 
 template <typename SIMDPolicy>
 Ray::Cpu::Renderer<SIMDPolicy>::Renderer(const settings_t &s, ILog *log)
-    : log_(log), use_tex_compression_(s.use_tex_compression), use_spatial_cache_(s.use_spatial_cache) {
+    : log_(log), use_tex_compression_(s.use_tex_compression), use_spatial_cache_(s.use_spatial_cache),
+      sort_rays_gpu_(s.sort_rays_gpu) {
     log->Info("============================================================================");
     log->Info("Compression  is %s", use_tex_compression_ ? "enabled" : "disabled");
     log->Info("SpatialCache is %s", use_spatial_cache_ ? "enabled" : "disabled");
     log->Info("============================================================================");
 
     Resize(s.w, s.h);
+
+#if 0 // Prepare GGX energy compensation LUTs
+    float ggx_E[32][32] = {};
+    std::string ggx_E_str;
+
+    float ggx_Eavg[32] = {};
+    std::string ggx_Eavg_str;
+
+    static const int SampleCountSqrt = 128;
+    float eavg_accum[32] = {};
+    for (int y = 0; y < 32; ++y) {
+        ggx_E_str += "{ ";
+        for (int x = 0; x < 32; ++x) {
+            const float rough = Ref::clamp(float(x) / 31.0f, 0.001f, 1.0f);
+            const float ndotv = Ref::clamp(float(y) / 31.0f, 0.001f, 1.0f);
+
+            const Ref::fvec2 alpha = Ref::sqr(rough);
+
+            float result = 0.0f;
+            for (int j = 0; j < SampleCountSqrt; ++j) {
+                for (int i = 0; i < SampleCountSqrt; ++i) {
+                    const Ref::fvec2 rand = {(i + 0.5f) / SampleCountSqrt, (j + 0.5f) / SampleCountSqrt};
+
+                    const Ref::fvec4 T = Ref::fvec4{1.0f, 0.0f, 0.0f, 0.0f};
+                    const Ref::fvec4 B = Ref::fvec4{0.0f, 1.0f, 0.0f, 0.0f};
+                    const Ref::fvec4 N = Ref::fvec4{0.0f, 0.0f, 1.0f, 0.0f};
+                    const Ref::fvec4 I = -Ref::fvec4{sqrtf(1.0f - sqr(ndotv)), 0.0f, ndotv, 0.0f};
+
+                    Ref::fvec4 V;
+                    Ref::fvec4 res = Ref::Sample_GGXSpecular_BSDF(T, B, N, I, alpha, 0.99f, 0.04f, Ref::fvec4{1.0f},
+                                                                  Ref::fvec4{1.0f}, rand, 0.0f, Ref::fvec4{0.0f},
+                                                                  Ref::fvec4{0.0f}, false, V);
+                    if (res.get<3>() > 0.0f) {
+                        res /= res.get<3>();
+                        result += res.get<0>();
+                    }
+                }
+            }
+            ggx_E[y][x] = Ref::clamp(result / (SampleCountSqrt * SampleCountSqrt), 0.0f, 1.0f);
+
+            ggx_E_str += std::to_string(ggx_E[y][x]);
+            ggx_E_str += "f, ";
+
+            // Eavg(rough) = 2 * Integral[0,1] E(ndotv, rough) * ndotv d(ndotv) (Kulla & Conty), reusing the
+            // E(ndotv, rough) samples computed above on the same ndotv grid instead of a separate MC pass.
+            eavg_accum[x] += 2.0f * ndotv * ggx_E[y][x];
+        }
+        ggx_E_str += "},\n";
+    }
+    for (int x = 0; x < 32; ++x) {
+        ggx_Eavg[x] = Ref::clamp(eavg_accum[x] / 32.0f, 0.0f, 1.0f);
+
+        ggx_Eavg_str += std::to_string(ggx_Eavg[x]);
+        ggx_Eavg_str += "f, ";
+    }
+
+    float ggx_E_glass[16][16][16] = {}, ggx_E_glass_inv[16][16][16];
+    std::string ggx_E_glass_str, ggx_E_glass_inv_str;
+
+    float ggx_Eavg_glass[16][16] = {}, ggx_Eavg_glass_inv[16][16] = {};
+    std::string ggx_Eavg_glass_str, ggx_Eavg_glass_inv_str;
+
+    for (int z = 0; z < 16; ++z) {
+        const float sqrt_f0 = sqr(Ref::clamp(float(z) / 15.0f, 0.0001f, 0.99f));
+        const float ior = (1.0f + sqrt_f0) / (1.0f - sqrt_f0);
+
+        // Eavg(rough, z) = 2 * Integral[0,1] E(ndotv, rough, z) * ndotv d(ndotv) (Kulla & Conty),
+        // reusing the E(ndotv, rough, z) samples computed below on the same ndotv grid.
+        float eavg_accum[16] = {}, eavg_accum_inv[16] = {};
+
+        ggx_E_glass_str += "{\n";
+        ggx_E_glass_inv_str += "{\n";
+        for (int y = 0; y < 16; ++y) {
+            ggx_E_glass_str += "    { ";
+            ggx_E_glass_inv_str += "    { ";
+            for (int x = 0; x < 16; ++x) {
+                const float rough = Ref::clamp(float(x) / 15.0f, 0.001f, 1.0f);
+                const float ndotv = Ref::clamp(float(y) / 15.0f, 0.001f, 1.0f);
+
+                const Ref::fvec2 alpha = Ref::sqr(rough);
+
+                float result = 0.0f, result_inv = 0.0f;
+                for (int j = 0; j < SampleCountSqrt; ++j) {
+                    for (int i = 0; i < SampleCountSqrt; ++i) {
+                        const Ref::fvec2 rand = {(i + 0.5f) / SampleCountSqrt, (j + 0.5f) / SampleCountSqrt};
+
+                        const Ref::fvec4 T = Ref::fvec4{1.0f, 0.0f, 0.0f, 0.0f};
+                        const Ref::fvec4 B = Ref::fvec4{0.0f, 1.0f, 0.0f, 0.0f};
+                        const Ref::fvec4 N = Ref::fvec4{0.0f, 0.0f, 1.0f, 0.0f};
+                        const Ref::fvec4 I = -Ref::fvec4{sqrtf(1.0f - sqr(ndotv)), 0.0f, ndotv, 0.0f};
+
+                        // NOTE: Fresnel split for reflection/refraction is already accounted inside of sampling
+                        // functions
+
+                        Ref::fvec4 V;
+                        Ref::fvec4 F =
+                            Ref::Sample_GGXRefractionSpecular_BSDF(T, B, N, I, alpha, ior, Ref::sqr(sqrt_f0),
+                                                                   Ref::fvec4{1.0f}, Ref::fvec4{1.0f}, rand, false, V);
+                        if (F.get<3>() > 0.0f) {
+                            F /= F.get<3>();
+                            result += F.get<0>();
+                        }
+
+                        F = Ref::Sample_GGXRefraction_BSDF(T, B, N, I, alpha, 1.0f / ior, Ref::fvec4{1.0f}, rand, true,
+                                                           false, V);
+                        if (F.get<3>() > 0.0f) {
+                            F /= F.get<3>();
+                            result += F.get<0>();
+                        }
+
+                        //
+
+                        const float inv_ior = 1.0f / ior;
+                        const float f0 = Ref::sqr((inv_ior - 1.0f) / (inv_ior + 1.0f));
+                        F = Ref::Sample_GGXRefractionSpecular_BSDF(T, B, N, I, alpha, inv_ior, f0, Ref::fvec4{1.0f},
+                                                                   Ref::fvec4{1.0f}, rand, false, V);
+                        if (F.get<3>() > 0.0f) {
+                            F /= F.get<3>();
+                            result_inv += F.get<0>();
+                        }
+
+                        F = Ref::Sample_GGXRefraction_BSDF(T, B, N, I, alpha, 1.0f / inv_ior, Ref::fvec4{1.0f}, rand,
+                                                           true, false, V);
+                        if (F.get<3>() > 0.0f) {
+                            F /= F.get<3>();
+                            result_inv += F.get<0>();
+                        }
+                    }
+                }
+                ggx_E_glass[z][y][x] = Ref::saturate(result / (SampleCountSqrt * SampleCountSqrt));
+                ggx_E_glass_inv[z][y][x] = Ref::saturate(result_inv / (SampleCountSqrt * SampleCountSqrt));
+
+                ggx_E_glass_str += std::to_string(ggx_E_glass[z][y][x]);
+                ggx_E_glass_str += "f, ";
+                ggx_E_glass_inv_str += std::to_string(ggx_E_glass_inv[z][y][x]);
+                ggx_E_glass_inv_str += "f, ";
+
+                eavg_accum[x] += 2.0f * ndotv * ggx_E_glass[z][y][x];
+                eavg_accum_inv[x] += 2.0f * ndotv * ggx_E_glass_inv[z][y][x];
+            }
+            ggx_E_glass_str += "},\n";
+            ggx_E_glass_inv_str += "},\n";
+        }
+        ggx_E_glass_str += "},\n";
+        ggx_E_glass_inv_str += "},\n";
+
+        ggx_Eavg_glass_str += "{ ";
+        ggx_Eavg_glass_inv_str += "{ ";
+        for (int x = 0; x < 16; ++x) {
+            ggx_Eavg_glass[z][x] = Ref::saturate(eavg_accum[x] / 16.0f);
+            ggx_Eavg_glass_inv[z][x] = Ref::saturate(eavg_accum_inv[x] / 16.0f);
+
+            ggx_Eavg_glass_str += std::to_string(ggx_Eavg_glass[z][x]);
+            ggx_Eavg_glass_str += "f, ";
+            ggx_Eavg_glass_inv_str += std::to_string(ggx_Eavg_glass_inv[z][x]);
+            ggx_Eavg_glass_inv_str += "f, ";
+        }
+        ggx_Eavg_glass_str += "},\n";
+        ggx_Eavg_glass_inv_str += "},\n";
+    }
+#endif
 }
 
 template <typename SIMDPolicy> Ray::SceneBase *Ray::Cpu::Renderer<SIMDPolicy>::CreateScene() {
-    return new Cpu::Scene(log_, type() != eRendererType::Reference /* use_wide_bvh */, use_tex_compression_,
-                          use_spatial_cache_);
+    const bool use_wide_bvh = (type() != eRendererType::Reference);
+    const bool use_compact_bvh = (type() != eRendererType::Reference);
+    return new Cpu::Scene(log_, use_wide_bvh, use_compact_bvh, use_tex_compression_, use_spatial_cache_);
 }
 
 template <typename SIMDPolicy>
@@ -394,11 +720,14 @@ void Ray::Cpu::Renderer<SIMDPolicy>::RenderScene(const SceneBase &scene, RegionC
                                   s.vertices_.empty() ? nullptr : &s.vertices_[0],
                                   s.nodes_.empty() ? nullptr : &s.nodes_[0],
                                   s.wnodes_.empty() ? nullptr : &s.wnodes_[0],
+                                  s.cwnodes_.empty() ? nullptr : &s.cwnodes_[0],
+                                  s.leaf_prims_.empty() ? nullptr : &s.leaf_prims_[0],
                                   s.tris_.empty() ? nullptr : &s.tris_[0],
                                   s.tri_indices_.empty() ? nullptr : &s.tri_indices_[0],
                                   s.mtris_.data(),
                                   s.tri_materials_.empty() ? nullptr : &s.tri_materials_[0],
                                   s.materials_.empty() ? nullptr : &s.materials_[0],
+                                  {s.material_buckets_},
                                   {s.lights_.data(), s.lights_.capacity()},
                                   {s.li_indices_},
                                   {s.dir_lights_},
@@ -406,6 +735,7 @@ void Ray::Cpu::Renderer<SIMDPolicy>::RenderScene(const SceneBase &scene, RegionC
                                   s.blocker_lights_count_,
                                   {s.light_nodes_},
                                   {s.light_cwnodes_},
+                                  {s.light_leaf_prims_},
                                   {s.sky_transmittance_lut_},
                                   {s.sky_multiscatter_lut_},
                                   cache_grid_params,
@@ -472,18 +802,38 @@ void Ray::Cpu::Renderer<SIMDPolicy>::RenderScene(const SceneBase &scene, RegionC
 
     p.secondary_rays.resize(p.primary_rays.size());
     p.shadow_rays.resize(p.primary_rays.size());
-    p.deferred_sky_indexes.resize(p.primary_rays.size());
 
-    int secondary_rays_count = 0, shadow_rays_count = 0, def_sky_count = 0;
+    int secondary_rays_count = 0, shadow_rays_count = 0;
 
     const eSpatialCacheMode cache_mode = use_spatial_cache_ ? eSpatialCacheMode::Query : eSpatialCacheMode::None;
-    SIMDPolicy::ShadePrimary(cam.pass_settings, p.intersections, p.primary_rays, rand_seq, rand_seed, region.iteration,
-                             cache_mode, sc_data, s.tex_storages_, &p.secondary_rays[0], &secondary_rays_count,
-                             &p.shadow_rays[0], &shadow_rays_count, &p.deferred_sky_indexes[0], &def_sky_count, w_,
-                             mix_factor, temp_buf_.data(), base_color_buf_.data(), depth_normals_buf_.data());
-    SIMDPolicy::ShadeSkyPrimary(cam.pass_settings, p.intersections, p.primary_rays,
-                                {&p.deferred_sky_indexes[0], def_sky_count}, sc_data, region.iteration, w_,
-                                temp_buf_.data());
+
+    constexpr uint32_t lanes = uint32_t(SIMDPolicy::ray_lanes);
+
+    uint32_t bucket_offsets[NUM_SHADING_BUCKETS + 1];
+    const uint32_t prim_gathered_pkts =
+        BuildBuckets(p, p.primary_rays, p.intersections, sc_data, uint32_t(p.primary_rays.size()), cache_mode, rand_seq,
+                     rand_seed, region.iteration, s.tex_storages_, bucket_offsets);
+    const Span<typename SIMDPolicy::HitDataType> prim_shade_inters{p.gathered_hits.data(), prim_gathered_pkts};
+    const Span<typename SIMDPolicy::RayDataType> prim_shade_rays{p.gathered_rays.data(), prim_gathered_pkts};
+    for (int bi = 0; bi < NUM_SHADING_BUCKETS; ++bi) {
+        const uint32_t b0 = bucket_offsets[bi], b1 = bucket_offsets[bi + 1];
+        if (b0 == b1) {
+            continue;
+        }
+        SIMDPolicy::ShadePrimary(cam.pass_settings, prim_shade_inters.subspan(b0, b1 - b0),
+                                 prim_shade_rays.subspan(b0, b1 - b0), bi,
+                                 Span<const uint32_t>{p.gathered_mat.data() + b0 * lanes, (b1 - b0) * lanes},
+                                 Span<const float>{p.gathered_mw.data() + b0 * lanes, (b1 - b0) * lanes}, rand_seq,
+                                 rand_seed, region.iteration, cache_mode, sc_data, s.tex_storages_,
+                                 &p.secondary_rays[0], &secondary_rays_count, &p.shadow_rays[0], &shadow_rays_count, w_,
+                                 mix_factor, temp_buf_.data(), base_color_buf_.data(), depth_normals_buf_.data());
+        if (bi == BUCKET_SKY_DEFERRED) {
+            // sky is just a bucket: its deferred pass runs in-place over the contiguous range
+            SIMDPolicy::ShadeSkyPrimary(cam.pass_settings, prim_shade_inters.subspan(b0, b1 - b0),
+                                        prim_shade_rays.subspan(b0, b1 - b0), sc_data, region.iteration, w_,
+                                        temp_buf_.data());
+        }
+    }
 
     const auto time_after_prim_shade = high_resolution_clock::now();
 
@@ -496,16 +846,24 @@ void Ray::Cpu::Renderer<SIMDPolicy>::RenderScene(const SceneBase &scene, RegionC
         secondary_shadow_time{};
 
     p.hash_values.resize(p.primary_rays.size());
-    p.scan_values.resize(round_up(rect.w, 4) * round_up(rect.h, 4));
-    p.chunks.resize(round_up(rect.w, 4) * round_up(rect.h, 4));
-    p.chunks_temp.resize(round_up(rect.w, 4) * round_up(rect.h, 4));
+    // sized off the ray scratch as well as the rect: the bucketized shade stage emits a padded
+    // (longer) run, and the sort writes one scan_values entry per lane of the run it sorts
+    const uint32_t lane_bound = std::max(uint32_t(round_up(rect.w, 4) * round_up(rect.h, 4)),
+                                         uint32_t(p.primary_rays.size()) * uint32_t(SIMDPolicy::ray_lanes));
+    p.scan_values.resize(lane_bound);
+    p.chunks.resize(lane_bound);
+    p.chunks_temp.resize(lane_bound);
 
     for (int bounce = 1; bounce <= cam.pass_settings.max_total_depth && secondary_rays_count; ++bounce) {
         const auto time_secondary_sort_start = high_resolution_clock::now();
 
-        secondary_rays_count = SIMDPolicy::SortRays_CPU(
-            Span<typename SIMDPolicy::RayDataType>{&p.secondary_rays[0], secondary_rays_count}, root_min, cell_size,
-            &p.hash_values[0], &p.scan_values[0], &p.chunks[0], &p.chunks_temp[0]);
+        SortSecondaryRays(p, Span<const typename SIMDPolicy::RayDataType>{&p.secondary_rays[0], secondary_rays_count},
+                          root_min, cell_size);
+
+        // the gather materializes the sorted order in p.primary_rays - the previous generation, dead by now
+        secondary_rays_count = SIMDPolicy::GatherRays(
+            Span<const typename SIMDPolicy::RayDataType>{&p.secondary_rays[0], secondary_rays_count}, &p.scan_values[0],
+            Span<typename SIMDPolicy::RayDataType>{&p.primary_rays[0], secondary_rays_count});
 
 #if 0 // debug hash values
         static std::vector<fvec3> color_table;
@@ -516,12 +874,12 @@ void Ray::Cpu::Renderer<SIMDPolicy>::RenderScene(const SceneBase &scene, RegionC
         }
 
         for (int i = 0; i < secondary_rays_count; i++) {
-            const auto &r = p.secondary_rays[i];
+            const auto &r = p.primary_rays[i];
 
             const int x = r.id.x;
             const int y = r.id.y;
 
-            const fvec3 &c = color_table[hash(p.hash_values[i]) % 1024];
+            const fvec3 &c = color_table[hash(p.hash_values[p.scan_values[i]]) % 1024];
 
             color_rgba_t col = { c[0], c[1], c[2], 1.0f };
             temp_buf_.SetPixel(x, y, col);
@@ -534,27 +892,44 @@ void Ray::Cpu::Renderer<SIMDPolicy>::RenderScene(const SceneBase &scene, RegionC
             p.intersections[i] = {};
         }
 
-        SIMDPolicy::TraceRays(Span<typename SIMDPolicy::RayDataType>{p.secondary_rays.data(), secondary_rays_count},
+        SIMDPolicy::TraceRays(Span<typename SIMDPolicy::RayDataType>{p.primary_rays.data(), secondary_rays_count},
                               cam.pass_settings.min_transp_depth, cam.pass_settings.max_transp_depth, sc_data,
                               tlas_root, true, s.tex_storages_, rand_seq, rand_seed, region.iteration, p.intersections);
 
         const auto time_secondary_shade_start = high_resolution_clock::now();
 
         int rays_count = secondary_rays_count;
-        secondary_rays_count = shadow_rays_count = def_sky_count = 0;
-        std::swap(p.primary_rays, p.secondary_rays);
+        secondary_rays_count = shadow_rays_count = 0;
 
         // Use direct clamping value only for the first intersection with lightsource
         const float clamp_direct = (bounce == 1) ? cam.pass_settings.clamp_direct : cam.pass_settings.clamp_indirect;
-        SIMDPolicy::ShadeSecondary(cam.pass_settings, clamp_direct,
-                                   Span<typename SIMDPolicy::HitDataType>{p.intersections.data(), rays_count},
-                                   Span<typename SIMDPolicy::RayDataType>{p.primary_rays.data(), rays_count}, rand_seq,
-                                   rand_seed, region.iteration, cache_mode, sc_data, s.tex_storages_,
-                                   &p.secondary_rays[0], &secondary_rays_count, &p.shadow_rays[0], &shadow_rays_count,
-                                   &p.deferred_sky_indexes[0], &def_sky_count, w_, temp_buf_.data(), nullptr, nullptr);
-        SIMDPolicy::ShadeSkySecondary(cam.pass_settings, clamp_direct, p.intersections, p.primary_rays,
-                                      {&p.deferred_sky_indexes[0], def_sky_count}, sc_data, region.iteration, w_,
-                                      temp_buf_.data());
+
+        uint32_t sec_bucket_offsets[NUM_SHADING_BUCKETS + 1];
+        const uint32_t sec_gathered_pkts =
+            BuildBuckets(p, p.primary_rays, p.intersections, sc_data, uint32_t(rays_count), cache_mode, rand_seq,
+                         rand_seed, region.iteration, s.tex_storages_, sec_bucket_offsets);
+        const Span<typename SIMDPolicy::HitDataType> sec_shade_inters{p.gathered_hits.data(), sec_gathered_pkts};
+        const Span<typename SIMDPolicy::RayDataType> sec_shade_rays{p.gathered_rays.data(), sec_gathered_pkts};
+        for (int bi = 0; bi < NUM_SHADING_BUCKETS; ++bi) {
+            const uint32_t b0 = sec_bucket_offsets[bi], b1 = sec_bucket_offsets[bi + 1];
+            if (b0 == b1) {
+                continue;
+            }
+            SIMDPolicy::ShadeSecondary(cam.pass_settings, clamp_direct, sec_shade_inters.subspan(b0, b1 - b0),
+                                       sec_shade_rays.subspan(b0, b1 - b0), bi,
+                                       Span<const uint32_t>{p.gathered_mat.data() + b0 * lanes, (b1 - b0) * lanes},
+                                       Span<const float>{p.gathered_mw.data() + b0 * lanes, (b1 - b0) * lanes},
+                                       rand_seq, rand_seed, region.iteration, cache_mode, sc_data, s.tex_storages_,
+                                       &p.secondary_rays[0], &secondary_rays_count, &p.shadow_rays[0],
+                                       &shadow_rays_count, w_, temp_buf_.data(), base_color_buf_.data(),
+                                       depth_normals_buf_.data());
+            if (bi == BUCKET_SKY_DEFERRED) {
+                // sky is just a bucket: its deferred pass runs in-place over the contiguous range
+                SIMDPolicy::ShadeSkySecondary(cam.pass_settings, clamp_direct, sec_shade_inters.subspan(b0, b1 - b0),
+                                              sec_shade_rays.subspan(b0, b1 - b0), sc_data, region.iteration, w_,
+                                              temp_buf_.data());
+            }
+        }
 
         const auto time_secondary_shadow_start = high_resolution_clock::now();
 
@@ -783,6 +1158,14 @@ template <typename SIMDPolicy> void Ray::Cpu::Renderer<SIMDPolicy>::DenoiseImage
     {
         std::lock_guard<std::mutex> _(mtx_);
         stats_.time_denoise_us += (unsigned long long)duration<double, std::micro>{denoise_end - denoise_start}.count();
+        const auto start_us =
+            (unsigned long long)duration<double, std::micro>{denoise_start.time_since_epoch()}.count();
+        const auto end_us = (unsigned long long)duration<double, std::micro>{denoise_end.time_since_epoch()}.count();
+        denoise_span_start_us_ = std::min(denoise_span_start_us_, start_us);
+        denoise_span_end_us_ = std::max(denoise_span_end_us_, end_us);
+        if (denoise_span_end_us_ > denoise_span_start_us_) {
+            stats_.time_denoise_span_us = denoise_span_end_us_ - denoise_span_start_us_;
+        }
     }
 }
 
@@ -795,6 +1178,8 @@ void Ray::Cpu::Renderer<SIMDPolicy>::DenoiseImage(const int pass, const RegionCo
     const int h_rounded = round_up(h_, 16);
 
     rect_t r = region.rect();
+    assert((r.x & 1) == 0 && (r.y & 1) == 0);
+    assert((r.x + r.w == w_ || (r.w & 1) == 0) && (r.y + r.h == h_ || (r.h & 1) == 0));
     if (pass < 15) {
         r.w = round_up(r.w, 16);
         r.h = round_up(r.h, 16);
@@ -802,7 +1187,12 @@ void Ray::Cpu::Renderer<SIMDPolicy>::DenoiseImage(const int pass, const RegionCo
 
     PassData<SIMDPolicy> &p = get_per_thread_pass_data<SIMDPolicy>();
 
-    const float *weights = unet_weights_.data();
+    // NEON asm kernels consume the f16 weights+bias mirror packed in InitUNetFilter (GPU parity)
+    const unet_w_t *weights;
+    if constexpr (std::is_same_v<unet_w_t, uint16_t>)
+        weights = unet_weights16_.data();
+    else
+        weights = unet_weights_.data();
     const unet_weight_offsets_t *offsets = &unet_offsets_;
 
     switch (pass) {
@@ -1003,6 +1393,14 @@ void Ray::Cpu::Renderer<SIMDPolicy>::DenoiseImage(const int pass, const RegionCo
     {
         std::lock_guard<std::mutex> _(mtx_);
         stats_.time_denoise_us += (unsigned long long)duration<double, std::micro>{denoise_end - denoise_start}.count();
+        const auto start_us =
+            (unsigned long long)duration<double, std::micro>{denoise_start.time_since_epoch()}.count();
+        const auto end_us = (unsigned long long)duration<double, std::micro>{denoise_end.time_since_epoch()}.count();
+        denoise_span_start_us_ = std::min(denoise_span_start_us_, start_us);
+        denoise_span_end_us_ = std::max(denoise_span_end_us_, end_us);
+        if (denoise_span_end_us_ > denoise_span_start_us_) {
+            stats_.time_denoise_span_us = denoise_span_end_us_ - denoise_span_start_us_;
+        }
     }
 }
 
@@ -1035,23 +1433,27 @@ void Ray::Cpu::Renderer<SIMDPolicy>::UpdateSpatialCache(const SceneBase &scene, 
                                   s.vertices_.empty() ? nullptr : &s.vertices_[0],
                                   s.nodes_.empty() ? nullptr : &s.nodes_[0],
                                   s.wnodes_.empty() ? nullptr : &s.wnodes_[0],
+                                  s.cwnodes_.empty() ? nullptr : &s.cwnodes_[0],
+                                  s.leaf_prims_.empty() ? nullptr : &s.leaf_prims_[0],
                                   s.tris_.empty() ? nullptr : &s.tris_[0],
                                   s.tri_indices_.empty() ? nullptr : &s.tri_indices_[0],
                                   s.mtris_.data(),
                                   s.tri_materials_.empty() ? nullptr : &s.tri_materials_[0],
                                   s.materials_.empty() ? nullptr : &s.materials_[0],
+                                  {s.material_buckets_},
                                   {s.lights_.data(), s.lights_.capacity()},
                                   {s.li_indices_},
-                                  {},
+                                  {s.dir_lights_},
                                   s.visible_lights_count_,
                                   s.blocker_lights_count_,
                                   {s.light_nodes_},
                                   {s.light_cwnodes_},
-                                  {},
-                                  {},
+                                  {s.light_leaf_prims_},
+                                  {s.sky_transmittance_lut_},
+                                  {s.sky_multiscatter_lut_},
                                   cache_grid_params,
-                                  {},
-                                  {}};
+                                  {s.spatial_cache_entries_},
+                                  {s.spatial_cache_voxels_prev_}};
 
     const uint32_t tlas_root = s.tlas_root_;
 
@@ -1095,35 +1497,59 @@ void Ray::Cpu::Renderer<SIMDPolicy>::UpdateSpatialCache(const SceneBase &scene, 
 
     int secondary_rays_count = 0, shadow_rays_count = 0;
 
-    SIMDPolicy::ShadePrimary(cam.pass_settings, p.intersections, p.primary_rays, rand_seq, rand_seed,
-                             region.cache_iteration, eSpatialCacheMode::Update, sc_data, s.tex_storages_,
-                             &p.secondary_rays[0], &secondary_rays_count, &p.shadow_rays[0], &shadow_rays_count,
-                             nullptr, nullptr, w_, 1.0f, temp_buf_.data(), nullptr, raw_filtered_buf_.data());
+    constexpr uint32_t lanes = uint32_t(SIMDPolicy::ray_lanes);
+
+    uint32_t bucket_offsets[NUM_SHADING_BUCKETS + 1];
+    const uint32_t upd_gathered_pkts = BuildBuckets(
+        p, p.primary_rays, p.intersections, sc_data, uint32_t(p.primary_rays.size()), eSpatialCacheMode::Update,
+        rand_seq, rand_seed, region.cache_iteration, s.tex_storages_, bucket_offsets);
+    const Span<typename SIMDPolicy::HitDataType> upd_shade_inters{p.gathered_hits.data(), upd_gathered_pkts};
+    const Span<typename SIMDPolicy::RayDataType> upd_shade_rays{p.gathered_rays.data(), upd_gathered_pkts};
+    for (int bi = 0; bi < NUM_SHADING_BUCKETS; ++bi) {
+        const uint32_t b0 = bucket_offsets[bi], b1 = bucket_offsets[bi + 1];
+        if (b0 == b1) {
+            continue;
+        }
+        SIMDPolicy::ShadePrimary(cam.pass_settings, upd_shade_inters.subspan(b0, b1 - b0),
+                                 upd_shade_rays.subspan(b0, b1 - b0), bi,
+                                 Span<const uint32_t>{p.gathered_mat.data() + b0 * lanes, (b1 - b0) * lanes},
+                                 Span<const float>{p.gathered_mw.data() + b0 * lanes, (b1 - b0) * lanes}, rand_seq,
+                                 rand_seed, region.cache_iteration, eSpatialCacheMode::Update, sc_data, s.tex_storages_,
+                                 &p.secondary_rays[0], &secondary_rays_count, &p.shadow_rays[0], &shadow_rays_count, w_,
+                                 1.0f, temp_buf_.data(), nullptr, raw_filtered_buf_.data());
+    }
 
     SIMDPolicy::TraceShadowRays(Span<typename SIMDPolicy::ShadowRayType>{p.shadow_rays.data(), shadow_rays_count},
                                 cam.pass_settings.max_transp_depth, cam.pass_settings.clamp_direct, sc_data, tlas_root,
                                 rand_seq, rand_seed, region.cache_iteration, s.tex_storages_, w_, temp_buf_.data());
 
     rect_fill<cache_data_t>(temp_cache_data_, (w_ / RAD_CACHE_DOWNSAMPLING_FACTOR), rect, cache_data_t{});
-    SIMDPolicy::SpatialCacheUpdate(cache_grid_params, p.intersections, p.primary_rays, temp_cache_data_,
+    SIMDPolicy::SpatialCacheUpdate(cache_grid_params, upd_shade_inters, upd_shade_rays, temp_cache_data_,
                                    temp_buf_.data(), raw_filtered_buf_.data(), w_, s.spatial_cache_entries_,
                                    s.spatial_cache_voxels_curr_);
 
     p.hash_values.resize(p.primary_rays.size());
-    p.scan_values.resize(round_up(rect.w, 4) * round_up(rect.h, 4));
-    p.chunks.resize(round_up(rect.w, 4) * round_up(rect.h, 4));
-    p.chunks_temp.resize(round_up(rect.w, 4) * round_up(rect.h, 4));
+    // sized off the ray scratch as well as the rect: the bucketized shade stage emits a padded
+    // (longer) run, and the sort writes one scan_values entry per lane of the run it sorts
+    const uint32_t lane_bound = std::max(uint32_t(round_up(rect.w, 4) * round_up(rect.h, 4)),
+                                         uint32_t(p.primary_rays.size()) * uint32_t(SIMDPolicy::ray_lanes));
+    p.scan_values.resize(lane_bound);
+    p.chunks.resize(lane_bound);
+    p.chunks_temp.resize(lane_bound);
 
     for (int bounce = 1; bounce <= cam.pass_settings.max_total_depth && secondary_rays_count; ++bounce) {
-        secondary_rays_count = SIMDPolicy::SortRays_CPU(
-            Span<typename SIMDPolicy::RayDataType>{&p.secondary_rays[0], secondary_rays_count}, root_min, cell_size,
-            &p.hash_values[0], &p.scan_values[0], &p.chunks[0], &p.chunks_temp[0]);
+        SortSecondaryRays(p, Span<const typename SIMDPolicy::RayDataType>{&p.secondary_rays[0], secondary_rays_count},
+                          root_min, cell_size);
+        // the gather materializes the sorted order in p.primary_rays - the previous generation, dead by now
+        secondary_rays_count = SIMDPolicy::GatherRays(
+            Span<const typename SIMDPolicy::RayDataType>{&p.secondary_rays[0], secondary_rays_count}, &p.scan_values[0],
+            Span<typename SIMDPolicy::RayDataType>{&p.primary_rays[0], secondary_rays_count});
 
         for (int i = 0; i < secondary_rays_count; i++) {
             p.intersections[i] = {};
         }
 
-        auto rays = Span<typename SIMDPolicy::RayDataType>{p.secondary_rays.data(), secondary_rays_count};
+        auto rays = Span<typename SIMDPolicy::RayDataType>{p.primary_rays.data(), secondary_rays_count};
         auto intersections = Span<typename SIMDPolicy::HitDataType>{p.intersections.data(), secondary_rays_count};
 
         SIMDPolicy::TraceRays(rays, cam.pass_settings.min_transp_depth, cam.pass_settings.max_transp_depth, sc_data,
@@ -1132,22 +1558,37 @@ void Ray::Cpu::Renderer<SIMDPolicy>::UpdateSpatialCache(const SceneBase &scene, 
 
         secondary_rays_count = 0;
         shadow_rays_count = 0;
-        std::swap(p.primary_rays, p.secondary_rays);
 
         // Use direct clamping value only for the first intersection with lightsource
         const float clamp_direct = (bounce == 1) ? cam.pass_settings.clamp_direct : cam.pass_settings.clamp_indirect;
-        SIMDPolicy::ShadeSecondary(cam.pass_settings, clamp_direct, intersections, rays, rand_seq, rand_seed,
-                                   region.cache_iteration, eSpatialCacheMode::Update, sc_data, s.tex_storages_,
-                                   &p.secondary_rays[0], &secondary_rays_count, &p.shadow_rays[0], &shadow_rays_count,
-                                   nullptr, nullptr, w_, temp_buf_.data(), nullptr, raw_filtered_buf_.data());
+
+        uint32_t sec_bucket_offsets[NUM_SHADING_BUCKETS + 1];
+        const uint32_t sec_gathered_pkts =
+            BuildBuckets(p, p.primary_rays, p.intersections, sc_data, uint32_t(rays.size()), eSpatialCacheMode::Update,
+                         rand_seq, rand_seed, region.cache_iteration, s.tex_storages_, sec_bucket_offsets);
+        const Span<typename SIMDPolicy::HitDataType> sec_shade_inters{p.gathered_hits.data(), sec_gathered_pkts};
+        const Span<typename SIMDPolicy::RayDataType> sec_shade_rays{p.gathered_rays.data(), sec_gathered_pkts};
+        for (int bi = 0; bi < NUM_SHADING_BUCKETS; ++bi) {
+            const uint32_t b0 = sec_bucket_offsets[bi], b1 = sec_bucket_offsets[bi + 1];
+            if (b0 == b1) {
+                continue;
+            }
+            SIMDPolicy::ShadeSecondary(cam.pass_settings, clamp_direct, sec_shade_inters.subspan(b0, b1 - b0),
+                                       sec_shade_rays.subspan(b0, b1 - b0), bi,
+                                       Span<const uint32_t>{p.gathered_mat.data() + b0 * lanes, (b1 - b0) * lanes},
+                                       Span<const float>{p.gathered_mw.data() + b0 * lanes, (b1 - b0) * lanes},
+                                       rand_seq, rand_seed, region.cache_iteration, eSpatialCacheMode::Update, sc_data,
+                                       s.tex_storages_, &p.secondary_rays[0], &secondary_rays_count, &p.shadow_rays[0],
+                                       &shadow_rays_count, w_, temp_buf_.data(), nullptr, raw_filtered_buf_.data());
+        }
 
         SIMDPolicy::TraceShadowRays(Span<typename SIMDPolicy::ShadowRayType>{p.shadow_rays.data(), shadow_rays_count},
                                     cam.pass_settings.max_transp_depth, cam.pass_settings.clamp_indirect, sc_data,
                                     tlas_root, rand_seq, rand_seed, region.cache_iteration, s.tex_storages_, w_,
                                     temp_buf_.data());
 
-        SIMDPolicy::SpatialCacheUpdate(cache_grid_params, intersections, rays, temp_cache_data_, temp_buf_.data(),
-                                       raw_filtered_buf_.data(), w_, s.spatial_cache_entries_,
+        SIMDPolicy::SpatialCacheUpdate(cache_grid_params, sec_shade_inters, sec_shade_rays, temp_cache_data_,
+                                       temp_buf_.data(), raw_filtered_buf_.data(), w_, s.spatial_cache_entries_,
                                        s.spatial_cache_voxels_curr_);
     }
 
@@ -1263,15 +1704,23 @@ Ray::unet_filter_properties_t Ray::Cpu::Renderer<SIMDPolicy>::InitUNetFilter(
     const int total_count = SetupUNetWeights<float>(8, nullptr, nullptr);
     unet_weights_.resize(total_count);
     SetupUNetWeights(8, &unet_offsets_, unet_weights_.data());
+    if constexpr (std::is_same_v<unet_w_t, uint16_t>) {
+        // pack f16 weights+biases once at load, like the GPU path: SetupUNetWeights<uint16_t> rewrites
+        // unet_offsets_ for the f16 layout (el_align 128 - all block bases 256 B aligned)
+        unet_weights16_.resize(SetupUNetWeights<uint16_t>(8, nullptr, nullptr));
+        SetupUNetWeights(8, &unet_offsets_, unet_weights16_.data());
+    }
 
     unet_alias_memory_ = alias_memory;
     UpdateUNetFilterMemory();
 
     unet_filter_properties_t out_props;
     out_props.pass_count = UNetFilterPasses;
+    constexpr size_t dep_slots = std::size(out_props.alias_dependencies[0]);
     for (int i = 0; i < UNetFilterPasses; ++i) {
-        std::fill(&out_props.alias_dependencies[i][0], &out_props.alias_dependencies[i][0] + 4, -1);
-        for (int j = 0; j < int(unet_alias_dependencies_[i].size()); ++j) {
+        assert(unet_alias_dependencies_[i].size() <= dep_slots);
+        std::fill(&out_props.alias_dependencies[i][0], &out_props.alias_dependencies[i][0] + dep_slots, -1);
+        for (int j = 0; j < int(unet_alias_dependencies_[i].size()) && j < int(dep_slots); ++j) {
             out_props.alias_dependencies[i][j] = unet_alias_dependencies_[i][j];
         }
     }
@@ -1288,9 +1737,13 @@ template <typename SIMDPolicy> void Ray::Cpu::Renderer<SIMDPolicy>::UpdateUNetFi
     const int required_memory = SetupUNetFilter(w_, h_, unet_alias_memory_, false, tensors, unet_alias_dependencies_);
 
 #ifndef NDEBUG
-    unet_tensors_heap_.resize(required_memory, NAN);
+    // Poison with quiet NaN: 0x7FC0 is the fp16 NaN pattern when tensors are stored as halfs
+    if constexpr (std::is_same_v<tensor_t, float>)
+        unet_tensors_heap_.resize(required_memory, NAN);
+    else
+        unet_tensors_heap_.resize(required_memory, tensor_t(0x7FC0));
 #else
-    unet_tensors_heap_.resize(required_memory, 0.0f);
+    unet_tensors_heap_.resize(required_memory, tensor_t(0));
 #endif
 
     unet_tensors_.encConv0 = unet_tensors_heap_.data() + tensors.enc_conv0_offset;

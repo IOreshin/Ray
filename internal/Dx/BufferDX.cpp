@@ -158,7 +158,7 @@ void Ray::Dx::Buffer::Resize(const uint32_t new_size, const bool keep_content) {
         return;
     }
 
-#ifdef ENABLE_GPU_DEBUG
+#ifdef RAY_ENABLE_GPU_DEBUG
     std::wstring temp_str(name_.begin(), name_.end());
     new_buf->SetName(temp_str.c_str());
 #endif
@@ -264,6 +264,7 @@ void Ray::Dx::Buffer::FreeImmediate() {
     assert(mapped_offset_ == 0xffffffff && mapped_size_ == 0 && !mapped_ptr_);
     if (handle_.buf) {
         handle_.buf->Release();
+        ctx_->staging_descr_alloc()->Free(eDescrType::CBV_SRV_UAV, handle_.cbv_srv_uav_ref);
 
         handle_ = {};
         size_ = 0;

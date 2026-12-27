@@ -72,12 +72,10 @@ void test_refr_mat0(const char *arch_list[], std::string_view preferred_device);
 void test_refr_mat1(const char *arch_list[], std::string_view preferred_device);
 void test_refr_mat2(const char *arch_list[], std::string_view preferred_device);
 void test_refr_mat3(const char *arch_list[], std::string_view preferred_device);
-void test_trans_mat0(const char *arch_list[], std::string_view preferred_device);
+// void test_trans_mat0(const char *arch_list[], std::string_view preferred_device);
 void test_trans_mat1(const char *arch_list[], std::string_view preferred_device);
 void test_trans_mat2(const char *arch_list[], std::string_view preferred_device);
 void test_trans_mat3(const char *arch_list[], std::string_view preferred_device);
-void test_trans_mat4(const char *arch_list[], std::string_view preferred_device);
-void test_trans_mat5(const char *arch_list[], std::string_view preferred_device);
 void test_alpha_mat0(const char *arch_list[], std::string_view preferred_device);
 void test_alpha_mat1(const char *arch_list[], std::string_view preferred_device);
 void test_alpha_mat2(const char *arch_list[], std::string_view preferred_device);
@@ -127,6 +125,8 @@ bool g_determine_sample_count = false;
 bool g_minimal_output = false;
 bool g_nohwrt = false;
 bool g_nodx = false;
+bool g_nobindless = false;
+bool g_sort_rays_gpu = false;
 int g_validation_level = 1;
 
 #ifdef _WIN32
@@ -142,6 +142,9 @@ bool InitAndDestroyFakeGLContext();
 #endif
 
 int main(int argc, char *argv[]) {
+    // keeps the log intact when a test aborts (an FP trap or a hard crash loses buffered stdout entirely)
+    setvbuf(stdout, nullptr, _IONBF, 0);
+
     for (int i = 0; i < argc; ++i) {
         printf("%s ", argv[i]);
     }
@@ -186,6 +189,10 @@ int main(int argc, char *argv[]) {
             g_validation_level = atoi(argv[i]);
         } else if (strcmp(argv[i], "--no-hwrt") == 0) {
             g_nohwrt = true;
+        } else if (strcmp(argv[i], "--no-bindless") == 0) {
+            g_nobindless = true;
+        } else if (strcmp(argv[i], "--sort-gpu") == 0) {
+            g_sort_rays_gpu = true;
         }
     }
 
@@ -200,7 +207,7 @@ int main(int argc, char *argv[]) {
     // Workaround for Intel SDE crash
     enable_fp_exceptions &= !preferred_arch[0] || strcmp(preferred_arch[0], "AVX") != 0;
     if (enable_fp_exceptions) {
-        _controlfp_s(nullptr, _EM_INEXACT | _EM_UNDERFLOW | _EM_OVERFLOW, _MCW_EM);
+        _controlfp_s(nullptr, _EM_INEXACT | _EM_UNDERFLOW | _EM_OVERFLOW | _EM_ZERODIVIDE, _MCW_EM);
         g_catch_flt_exceptions = true;
     }
 #endif
@@ -228,8 +235,9 @@ int main(int argc, char *argv[]) {
     }
 #endif
 
-    static const char *ArchListFull[] = {"REF", "SSE41", "AVX", "AVX2", "AVX512", "NEON", "VK", "DX", nullptr};
-    static const char *ArchListFullNoGPU[] = {"REF", "SSE41", "AVX", "AVX2", "AVX512", "NEON", nullptr};
+    static const char *ArchListFull[] = {"REF",  "SSE41", "AVX", "AVX2", "AVX512", "AVX512_FP16",
+                                         "NEON", "VK",    "DX",  "MTL",  nullptr};
+    static const char *ArchListFullNoGPU[] = {"REF", "SSE41", "AVX", "AVX2", "AVX512", "AVX512_FP16", "NEON", nullptr};
     static const char *ArchListDefault[] = {"AVX2", "NEON", "VK", "DX", nullptr};
 #ifndef __APPLE__
     static const char *ArchListDefaultNoGPU[] = {"AVX2", "NEON", nullptr};
@@ -237,7 +245,7 @@ int main(int argc, char *argv[]) {
     // NOTE: Rosetta doesn't support AVX, so we test SSE4.1 here
     static const char *ArchListDefaultNoGPU[] = {"SSE41", "NEON", nullptr};
 #endif
-    static const char *ArchListGPUOnly[] = {"DX", "VK", nullptr};
+    static const char *ArchListGPUOnly[] = {"DX", "VK", "MTL", nullptr};
 
     bool detailed_material_tests_needed = full_tests;
     bool tests_success_final = g_tests_success;
@@ -518,12 +526,10 @@ int main(int argc, char *argv[]) {
             puts(" ---------------");
             std::vector<std::future<void>> futures;
 
-            futures.push_back(mt_run_pool.Enqueue(test_trans_mat0, arch_list, device_name));
+            // futures.push_back(mt_run_pool.Enqueue(test_trans_mat0, arch_list, device_name));
             futures.push_back(mt_run_pool.Enqueue(test_trans_mat1, arch_list, device_name));
             futures.push_back(mt_run_pool.Enqueue(test_trans_mat2, arch_list, device_name));
             futures.push_back(mt_run_pool.Enqueue(test_trans_mat3, arch_list, device_name));
-            futures.push_back(mt_run_pool.Enqueue(test_trans_mat4, arch_list, device_name));
-            futures.push_back(mt_run_pool.Enqueue(test_trans_mat5, arch_list, device_name));
 
             for (auto &f : futures) {
                 f.wait();

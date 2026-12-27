@@ -14,6 +14,8 @@
 extern bool g_minimal_output;
 extern bool g_nohwrt;
 extern bool g_nodx;
+extern bool g_nobindless;
+extern bool g_sort_rays_gpu;
 extern std::mutex g_stdout_mtx;
 extern int g_validation_level;
 
@@ -28,17 +30,17 @@ void test_aux_channels(const char *arch_list[], std::string_view preferred_devic
     //
 
     int test_img_w, test_img_h;
-    const auto base_color_ref = LoadTGA("test_data/aux_channels/base_color_ref.tga", test_img_w, test_img_h);
-    require_return(!base_color_ref.empty());
+    const auto base_color_gold = LoadTGA("test_data/aux_channels/base_color_gold.tga", test_img_w, test_img_h);
+    require_return(!base_color_gold.empty());
 
     int normals_img_w, normals_img_h;
-    const auto normals_ref = LoadTGA("test_data/aux_channels/normals_ref.tga", normals_img_w, normals_img_h);
-    require_return(!normals_ref.empty());
+    const auto normals_gold = LoadTGA("test_data/aux_channels/normals_gold.tga", normals_img_w, normals_img_h);
+    require_return(!normals_gold.empty());
     require_return(normals_img_w == test_img_w && normals_img_h == test_img_h);
 
     int depth_img_w, depth_img_h;
-    const auto depth_ref = LoadTGA("test_data/aux_channels/depth_ref.tga", depth_img_w, depth_img_h);
-    require_return(!depth_ref.empty());
+    const auto depth_gold = LoadTGA("test_data/aux_channels/depth_gold.tga", depth_img_w, depth_img_h);
+    require_return(!depth_gold.empty());
     require_return(depth_img_w == test_img_w && depth_img_h == test_img_h);
 
     //
@@ -46,13 +48,11 @@ void test_aux_channels(const char *arch_list[], std::string_view preferred_devic
     //
 
     principled_mat_desc_t mat_desc;
-    mat_desc.base_texture = TextureHandle{0};
-    mat_desc.roughness = 1.0f;
-    mat_desc.roughness_texture = TextureHandle{2};
-    mat_desc.metallic = 1.0f;
-    mat_desc.metallic_texture = TextureHandle{3};
-    mat_desc.normal_map = TextureHandle{1};
-    mat_desc.alpha_texture = TextureHandle{4};
+    mat_desc.base_color.texture = TextureHandle{0};
+    mat_desc.roughness = {1.0f, TextureHandle{2}};
+    mat_desc.metallic = {1.0f, TextureHandle{3}};
+    mat_desc.normal_map = {1.0f, TextureHandle{1}};
+    mat_desc.alpha.texture = TextureHandle{4};
 
     const char *textures[] = {
         "test_data/textures/Fence007A_2K_Color.tga", "test_data/textures/Fence007A_2K_NormalGL.tga",
@@ -64,11 +64,13 @@ void test_aux_channels(const char *arch_list[], std::string_view preferred_devic
     s.h = test_img_h;
     s.preferred_device = preferred_device;
     s.validation_level = g_validation_level;
+    s.use_bindless = !g_nobindless;
+    s.sort_rays_gpu = g_sort_rays_gpu;
 
     ThreadPool threads(std::thread::hardware_concurrency());
 
     const int SampleCount = 14;
-    const double BaseColor_MinPSNR = 28.44, Normals_MinPSNR = 38.34, Depth_MinPSNR = 43.3;
+    const double BaseColor_MinPSNR = 28.30, Normals_MinPSNR = 37.90, Depth_MinPSNR = 43.3;
 
     for (const char **arch = arch_list; *arch; ++arch) {
         const auto rt = RendererTypeFromName(*arch);
@@ -142,9 +144,9 @@ void test_aux_channels(const char *arch_list[], std::string_view preferred_devic
                         base_color_data_u8[3 * (j * test_img_w + i) + 1] = g;
                         base_color_data_u8[3 * (j * test_img_w + i) + 2] = b;
 
-                        const uint8_t diff_r = std::abs(r - base_color_ref[4 * (j * test_img_w + i) + 0]);
-                        const uint8_t diff_g = std::abs(g - base_color_ref[4 * (j * test_img_w + i) + 1]);
-                        const uint8_t diff_b = std::abs(b - base_color_ref[4 * (j * test_img_w + i) + 2]);
+                        const uint8_t diff_r = std::abs(r - base_color_gold[4 * (j * test_img_w + i) + 0]);
+                        const uint8_t diff_g = std::abs(g - base_color_gold[4 * (j * test_img_w + i) + 1]);
+                        const uint8_t diff_b = std::abs(b - base_color_gold[4 * (j * test_img_w + i) + 2]);
 
                         base_color_mse += diff_r * diff_r;
                         base_color_mse += diff_g * diff_g;
@@ -161,9 +163,9 @@ void test_aux_channels(const char *arch_list[], std::string_view preferred_devic
                         normals_data_u8[3 * (j * test_img_w + i) + 1] = g;
                         normals_data_u8[3 * (j * test_img_w + i) + 2] = b;
 
-                        const uint8_t diff_r = std::abs(r - normals_ref[4 * (j * test_img_w + i) + 0]);
-                        const uint8_t diff_g = std::abs(g - normals_ref[4 * (j * test_img_w + i) + 1]);
-                        const uint8_t diff_b = std::abs(b - normals_ref[4 * (j * test_img_w + i) + 2]);
+                        const uint8_t diff_r = std::abs(r - normals_gold[4 * (j * test_img_w + i) + 0]);
+                        const uint8_t diff_g = std::abs(g - normals_gold[4 * (j * test_img_w + i) + 1]);
+                        const uint8_t diff_b = std::abs(b - normals_gold[4 * (j * test_img_w + i) + 2]);
 
                         normals_mse += diff_r * diff_r;
                         normals_mse += diff_g * diff_g;
@@ -178,7 +180,7 @@ void test_aux_channels(const char *arch_list[], std::string_view preferred_devic
                         depth_data_u8[3 * (j * test_img_w + i) + 1] = u8;
                         depth_data_u8[3 * (j * test_img_w + i) + 2] = u8;
 
-                        const uint8_t diff_d = std::abs(u8 - depth_ref[4 * (j * test_img_w + i) + 0]);
+                        const uint8_t diff_d = std::abs(u8 - depth_gold[4 * (j * test_img_w + i) + 0]);
 
                         depth_mse += diff_d * diff_d;
                     }

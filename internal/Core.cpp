@@ -12,7 +12,9 @@
 #include "BVHSplit.h"
 
 namespace Ray {
+#include "precomputed/__ggx_energy_compensation.inl"
 #include "precomputed/__pmj02_samples.inl"
+#include "precomputed/__sheen_ltc.inl"
 
 force_inline Ref::fvec3 cross(const Ref::fvec3 &v1, const Ref::fvec3 &v2) {
     return {v1[1] * v2[2] - v1[2] * v2[1], v1[2] * v2[0] - v1[0] * v2[2], v1[0] * v2[1] - v1[1] * v2[0]};
@@ -90,13 +92,33 @@ void sort_mort_codes(uint32_t *morton_codes, size_t prims_count, uint32_t *out_i
     }
 }
 
-uint16_t encode_snorm_u16(const float f) { return uint16_t(std::round(clamp((f + 1) / 2.0f, 0.0f, 1.0f) * 65535.0f)); }
+uint16_t encode_snorm_u16(const float f) { return uint16_t(roundf(clamp((f + 1) / 2.0f, 0.0f, 1.0f) * 65535.0f)); }
+
+uint8_t encode_snorm_u8(const float f) { return uint8_t(roundf(clamp((f + 1) / 2.0f, 0.0f, 1.0f) * 255.0f)); }
 
 uint32_t encode_cosines(const float cos_a, const float cos_b) {
     // NOTE: 65534 was chosen for precise 0.0 representation
-    const uint32_t a = uint32_t(std::floor(65534.0f * ((cos_a + 1.0f) / 2.0f)));
-    const uint32_t b = uint32_t(std::floor(65534.0f * ((cos_b + 1.0f) / 2.0f)));
+    const uint32_t a = uint32_t(floorf(65534.0f * ((cos_a + 1.0f) / 2.0f)));
+    const uint32_t b = uint32_t(floorf(65534.0f * ((cos_b + 1.0f) / 2.0f)));
     return (a << 16) | b;
+}
+
+uint16_t encode_cosines8(const float cos_a, const float cos_b) {
+    // NOTE: 254 was chosen for precise 0.0 representation
+    const uint16_t a = uint16_t(floorf(254.0f * ((cos_a + 1.0f) / 2.0f)));
+    const uint16_t b = uint16_t(floorf(254.0f * ((cos_b + 1.0f) / 2.0f)));
+    return uint16_t((a << 8) | b);
+}
+
+// Child flux stored as an 8-bit fraction of the parent's flux, on a cube curve so that faint children
+// stay representable - a sqrt curve leaves children that land on single-digit codes ~19% short of
+// their real importance, which under-samples small bright lights. Every consumer normalizes
+// importance inside the node, so the per-node scale cancels and only the ratio matters.
+uint8_t encode_flux(const float flux, const float parent_flux) {
+    if (flux <= 0.0f || parent_flux <= 0.0f) {
+        return 0;
+    }
+    return uint8_t(int(fmaxf(1.0f, roundf(255.0f * cbrtf(clamp(flux / parent_flux, 0.0f, 1.0f))))));
 }
 
 float quantize(const float v, const float min, const float max) {
@@ -104,6 +126,23 @@ float quantize(const float v, const float min, const float max) {
         return 0.0f;
     }
     return clamp(255.0f * (v - min) / (max - min), 0.0f, 255.0f);
+}
+
+// Expand the max corner so that the quantization step becomes a power of two (CWBVH-style
+// implicit exponent encoding). The inflated extent is >= the real one, keeping boxes conservative.
+// out_exp receives the per-axis log2 of the quantization step (stored in the node).
+static void pow2Extents(const float min[3], float max[3], int8_t out_exp[3]) {
+    for (int i = 0; i < 3; ++i) {
+        const float ext = max[i] - min[i];
+        if (ext > 0.0f) {
+            const int e = (int)ceilf(log2f(ext / 255.0f));
+            assert(e >= -126 && e <= 127);
+            out_exp[i] = int8_t(e);
+            max[i] = min[i] + 255.0f * exp2f(float(e));
+        } else {
+            out_exp[i] = 0;
+        }
+    }
 }
 } // namespace Ray
 
@@ -142,6 +181,51 @@ void Ray::DirToCanonical(const float d[3], const float y_rotation, float out_p[2
     out_p[1] = phi / (2.0f * PI);
 }
 
+// ∫_a^b max(0, 1-|t-c|) dt - overlap of a 1D bilinear (tent) basis function with an interval
+float Ray::tent_overlap(float a, float b, float c) {
+    const float lo = (a > c - 1.0f ? a : c - 1.0f);
+    const float hi = (b < c + 1.0f ? b : c + 1.0f);
+    if (hi <= lo) {
+        return 0.0f;
+    }
+    const auto F = [](float u) { // ∫_{-1}^{u} (1-|s|) ds
+        if (u <= -1.0f) {
+            return 0.0f;
+        }
+        if (u >= 1.0f) {
+            return 1.0f;
+        }
+        return u < 0.0f ? 0.5f * (u + 1.0f) * (u + 1.0f) : 1.0f - 0.5f * (1.0f - u) * (1.0f - u);
+    };
+    return F(hi - c) - F(lo - c);
+}
+
+// ∫_a^b max(0, 1-|t-c|)·sin(κt) dt - same, with the equirect solid-angle Jacobian folded in
+float Ray::tent_sin_overlap(float a, float b, float c, float kappa) {
+    const float lo = (a > c - 1.0f ? a : c - 1.0f);
+    const float hi = (b < c + 1.0f ? b : c + 1.0f);
+    if (hi <= lo) {
+        return 0.0f;
+    }
+    const float k1 = 1.0f / kappa;
+    const float k2 = k1 * k1;
+    const auto A = [&](float t) { // antiderivative of (1+t-c)·sin(κt)
+        return -(1.0f + t - c) * std::cos(kappa * t) * k1 + std::sin(kappa * t) * k2;
+    };
+    const auto B = [&](float t) { // antiderivative of (1-t+c)·sin(κt)
+        return -(1.0f - t + c) * std::cos(kappa * t) * k1 - std::sin(kappa * t) * k2;
+    };
+    const float m = (c < lo ? lo : (c > hi ? hi : c));
+    float res = 0.0f;
+    if (m > lo) {
+        res += A(m) - A(lo);
+    }
+    if (hi > m) {
+        res += B(hi) - B(m);
+    }
+    return res;
+}
+
 uint32_t Ray::EncodeOctDir(const float d[3]) {
     const float denom = fabsf(d[0]) + fabsf(d[1]) + fabsf(d[2]);
     const float v[3] = {d[0] / denom, d[1] / denom, d[2] / denom};
@@ -153,6 +237,20 @@ uint32_t Ray::EncodeOctDir(const float d[3]) {
     const uint16_t x = encode_snorm_u16(v[0]);
     const uint16_t y = encode_snorm_u16(v[1]);
     return (uint32_t(x) << 16) | y;
+}
+
+// Same octahedral packing, 8 bits per component (compact light trees)
+uint16_t Ray::EncodeOctDir8(const float d[3]) {
+    const float denom = fabsf(d[0]) + fabsf(d[1]) + fabsf(d[2]);
+    const float v[3] = {d[0] / denom, d[1] / denom, d[2] / denom};
+    if (v[2] < 0.0f) {
+        const uint8_t x = encode_snorm_u8((1.0f - fabsf(v[1])) * copysignf(1.0f, v[0]));
+        const uint8_t y = encode_snorm_u8((1.0f - fabsf(v[0])) * copysignf(1.0f, v[1]));
+        return (uint16_t(x) << 8) | y;
+    }
+    const uint8_t x = encode_snorm_u8(v[0]);
+    const uint8_t y = encode_snorm_u8(v[1]);
+    return (uint16_t(x) << 8) | y;
 }
 
 // Used to convert 16x16 sphere sector coordinates to single value
@@ -296,10 +394,10 @@ uint32_t Ray::PreprocessMesh(const vtx_attribute_t &positions, Span<const uint32
 
     const size_t indices_start = out_tri_indices.size();
     uint32_t num_out_nodes;
-    if (!s.use_fast_bvh_build || s.primitive_alignment != 1) {
-        num_out_nodes = PreprocessPrims_SAH(primitives, positions, s, out_nodes, out_tri_indices);
+    if (s.use_fast_bvh_build) {
+        num_out_nodes = PreprocessPrims_HLBVH(primitives, s, out_nodes, out_tri_indices);
     } else {
-        num_out_nodes = PreprocessPrims_HLBVH(primitives, out_nodes, out_tri_indices);
+        num_out_nodes = PreprocessPrims_SAH(primitives, positions, s, out_nodes, out_tri_indices);
     }
 
     // make sure mesh occupies the whole 8-triangle slot
@@ -327,77 +425,9 @@ uint32_t Ray::PreprocessMesh(const vtx_attribute_t &positions, Span<const uint32
     return num_out_nodes;
 }
 
-uint32_t Ray::EmitLBVH_r(const prim_t *prims, const uint32_t *indices, const uint32_t *morton_codes,
-                         uint32_t prim_index, uint32_t prim_count, uint32_t index_offset, int bit_index,
-                         std::vector<bvh_node_t> &out_nodes) {
-    if (bit_index == -1 || prim_count < 8) {
-        Ref::fvec4 bbox_min = {FLT_MAX}, bbox_max = {-FLT_MAX};
-
-        for (uint32_t i = prim_index; i < prim_index + prim_count; i++) {
-            bbox_min = min(bbox_min, prims[indices[i]].bbox_min);
-            bbox_max = max(bbox_max, prims[indices[i]].bbox_max);
-        }
-
-        const auto node_index = uint32_t(out_nodes.size());
-
-        out_nodes.emplace_back();
-        bvh_node_t &node = out_nodes.back();
-
-        node.prim_index = LEAF_NODE_BIT + prim_index + index_offset;
-        node.prim_count = prim_count;
-
-        memcpy(&node.bbox_min[0], value_ptr(bbox_min), 3 * sizeof(float));
-        memcpy(&node.bbox_max[0], value_ptr(bbox_max), 3 * sizeof(float));
-
-        return node_index;
-    } else {
-        const uint32_t mask = (1u << bit_index);
-
-        if ((morton_codes[prim_index] & mask) == (morton_codes[prim_index + prim_count - 1] & mask)) {
-            return EmitLBVH_r(prims, indices, morton_codes, prim_index, prim_count, index_offset, bit_index - 1,
-                              out_nodes);
-        }
-
-        uint32_t search_start = prim_index, search_end = search_start + prim_count - 1;
-        while (search_start + 1 != search_end) {
-            const uint32_t mid = (search_start + search_end) / 2;
-            if ((morton_codes[search_start] & mask) == (morton_codes[mid] & mask)) {
-                search_start = mid;
-            } else {
-                search_end = mid;
-            }
-        }
-
-        const uint32_t split_offset = search_end - prim_index;
-
-        const auto node_index = uint32_t(out_nodes.size());
-        out_nodes.emplace_back();
-
-        uint32_t child0 =
-            EmitLBVH_r(prims, indices, morton_codes, prim_index, split_offset, index_offset, bit_index - 1, out_nodes);
-        uint32_t child1 = EmitLBVH_r(prims, indices, morton_codes, prim_index + split_offset, prim_count - split_offset,
-                                     index_offset, bit_index - 1, out_nodes);
-
-        uint32_t space_axis = bit_index % 3;
-        if (out_nodes[child0].bbox_min[space_axis] > out_nodes[child1].bbox_min[space_axis]) {
-            std::swap(child0, child1);
-        }
-
-        bvh_node_t &par_node = out_nodes[node_index];
-        par_node.left_child = child0;
-        par_node.right_child = (space_axis << 30) + child1;
-
-        for (int i = 0; i < 3; i++) {
-            par_node.bbox_min[i] = fminf(out_nodes[child0].bbox_min[i], out_nodes[child1].bbox_min[i]);
-            par_node.bbox_max[i] = fmaxf(out_nodes[child0].bbox_max[i], out_nodes[child1].bbox_max[i]);
-        }
-
-        return node_index;
-    }
-}
-
 uint32_t Ray::EmitLBVH(const prim_t *prims, const uint32_t *indices, const uint32_t *morton_codes, uint32_t prim_index,
-                       uint32_t prim_count, uint32_t index_offset, int bit_index, std::vector<bvh_node_t> &out_nodes) {
+                       uint32_t prim_count, std::vector<uint32_t> &out_indices, int alignment, int bit_index,
+                       std::vector<bvh_node_t> &out_nodes) {
     struct proc_item_t {
         int bit_index;
         uint32_t prim_index, prim_count;
@@ -424,8 +454,13 @@ uint32_t Ray::EmitLBVH(const prim_t *prims, const uint32_t *indices, const uint3
 
             bvh_node_t &node = out_nodes[cur.node_index];
 
-            node.prim_index = LEAF_NODE_BIT + cur.prim_index + index_offset;
+            node.prim_index = LEAF_NODE_BIT + uint32_t(out_indices.size());
             node.prim_count = cur.prim_count;
+
+            for (uint32_t i = cur.prim_index; i < cur.prim_index + cur.prim_count; i++)
+                out_indices.push_back(indices[i]);
+            while (out_indices.size() % alignment)
+                out_indices.push_back(out_indices.back());
 
             memcpy(&node.bbox_min[0], value_ptr(bbox_min), 3 * sizeof(float));
             memcpy(&node.bbox_max[0], value_ptr(bbox_max), 3 * sizeof(float));
@@ -491,54 +526,69 @@ uint32_t Ray::EmitLBVH(const prim_t *prims, const uint32_t *indices, const uint3
 
 uint32_t Ray::PreprocessPrims_SAH(Span<const prim_t> prims, const vtx_attribute_t &positions, const bvh_settings_t &s,
                                   std::vector<bvh_node_t> &out_nodes, std::vector<uint32_t> &out_indices) {
-    struct prims_coll_t {
-        std::vector<uint32_t> indices;
+    struct node_range_t {
+        uint32_t start = 0, end = 0;
+        uint32_t node_index = 0;
         Ref::fvec4 min = {FLT_MAX, FLT_MAX, FLT_MAX, 0.0f}, max = {-FLT_MAX, -FLT_MAX, -FLT_MAX, 0.0f};
-        prims_coll_t() = default;
-        prims_coll_t(std::vector<uint32_t> &&_indices, const Ref::fvec4 &_min, const Ref::fvec4 &_max)
-            : indices(std::move(_indices)), min(_min), max(_max) {}
+        int depth = 0;
+        int spatial_depth = 0;
+        int duplicates = 0;
+        node_range_t() = default;
+        node_range_t(uint32_t _start, uint32_t _end, uint32_t _node_index, const Ref::fvec4 &_min,
+                     const Ref::fvec4 &_max, int _depth)
+            : start(_start), end(_end), node_index(_node_index), min(_min), max(_max), depth(_depth) {}
     };
 
-    std::deque<prims_coll_t, aligned_allocator<prims_coll_t, alignof(prims_coll_t)>> prim_lists;
-    prim_lists.emplace_back();
-
-    size_t num_nodes = out_nodes.size();
-    const auto root_node_index = uint32_t(num_nodes);
-
+    std::vector<ref_t> refs(prims.size());
+    Ref::fvec4 root_min = {FLT_MAX, FLT_MAX, FLT_MAX, 0.0f}, root_max = {-FLT_MAX, -FLT_MAX, -FLT_MAX, 0.0f};
     for (uint32_t j = 0; j < uint32_t(prims.size()); j++) {
-        prim_lists.back().indices.push_back(j);
-        prim_lists.back().min = min(prim_lists.back().min, prims[j].bbox_min);
-        prim_lists.back().max = max(prim_lists.back().max, prims[j].bbox_max);
+        refs[j] = {prims[j].bbox_min, prims[j].bbox_max, j};
+        root_min = min(root_min, prims[j].bbox_min);
+        root_max = max(root_max, prims[j].bbox_max);
     }
 
-    Ref::fvec4 root_min = prim_lists.back().min, root_max = prim_lists.back().max;
+    const int dup_budget = int(prims.size()) / 8;
+    if (s.allow_spatial_splits) {
+        refs.reserve(refs.size() + size_t(dup_budget) + 16);
+    }
 
-    while (!prim_lists.empty()) {
-        split_data_t split_data =
-            SplitPrimitives_SAH(prims.data(), prim_lists.back().indices, positions, prim_lists.back().min,
-                                prim_lists.back().max, root_min, root_max, s);
-        prim_lists.pop_back();
+    // The node's references always sit at the end of refs: children are processed right-first
+    // (LIFO) and leaves pop their range, so spatial splits can append duplicates at the tail.
+    // Node slots are reserved when the children are pushed, so the emission order is free.
+    std::deque<node_range_t, aligned_allocator<node_range_t, alignof(node_range_t)>> node_stack;
+    const auto root_node_index = uint32_t(out_nodes.size());
+    out_nodes.emplace_back();
+    uint32_t next_node_index = root_node_index + 1;
+    node_stack.emplace_back(0, uint32_t(refs.size()), root_node_index, root_min, root_max, 0);
+    scratch_t scratch;
 
-        if (split_data.right_indices.empty()) {
-            Ref::fvec4 bbox_min = split_data.left_bounds[0], bbox_max = split_data.left_bounds[1];
+    while (!node_stack.empty()) {
+        const node_range_t range = node_stack.back();
+        node_stack.pop_back();
+        assert(range.end == refs.size());
 
-            out_nodes.emplace_back();
-            bvh_node_t &n = out_nodes.back();
+        const bool allow_spatial = s.allow_spatial_splits && range.duplicates < dup_budget;
+        const split_result_t split =
+            SplitPrimitives_SAH(prims.data(), refs, range.start, range.end, positions, range.min, range.max, root_min,
+                                root_max, s, range.depth, range.spatial_depth, allow_spatial, scratch);
+
+        if (split.is_leaf) {
+            bvh_node_t &n = out_nodes[range.node_index];
 
             n.prim_index = LEAF_NODE_BIT + uint32_t(out_indices.size());
-            n.prim_count = uint32_t(split_data.left_indices.size());
-            memcpy(&n.bbox_min[0], value_ptr(bbox_min), 3 * sizeof(float));
-            memcpy(&n.bbox_max[0], value_ptr(bbox_max), 3 * sizeof(float));
-            out_indices.insert(out_indices.end(), split_data.left_indices.begin(), split_data.left_indices.end());
+            n.prim_count = range.end - range.start;
+            memcpy(&n.bbox_min[0], value_ptr(range.min), 3 * sizeof(float));
+            memcpy(&n.bbox_max[0], value_ptr(range.max), 3 * sizeof(float));
+            for (uint32_t i = range.start; i < range.end; i++)
+                out_indices.push_back(refs[i].prim_index);
             while (out_indices.size() % s.primitive_alignment) {
                 out_indices.push_back(out_indices.back());
             }
+            refs.resize(range.start);
         } else {
-            const auto index = uint32_t(num_nodes);
-
             uint32_t space_axis = 0;
-            const Ref::fvec4 c_left = (split_data.left_bounds[0] + split_data.left_bounds[1]) / 2.0f,
-                             c_right = (split_data.right_bounds[0] + split_data.right_bounds[1]) / 2.0f;
+            const Ref::fvec4 c_left = (split.left_bounds[0] + split.left_bounds[1]) / 2.0f,
+                             c_right = (split.right_bounds[0] + split.right_bounds[1]) / 2.0f;
 
             const Ref::fvec4 dist = abs(c_left - c_right);
 
@@ -550,58 +600,72 @@ uint32_t Ray::PreprocessPrims_SAH(Span<const prim_t> prims, const vtx_attribute_
                 space_axis = 2;
             }
 
-            const Ref::fvec4 bbox_min = min(split_data.left_bounds[0], split_data.right_bounds[0]),
-                             bbox_max = max(split_data.left_bounds[1], split_data.right_bounds[1]);
+            const Ref::fvec4 bbox_min = min(split.left_bounds[0], split.right_bounds[0]),
+                             bbox_max = max(split.left_bounds[1], split.right_bounds[1]);
 
-            out_nodes.emplace_back();
-            bvh_node_t &n = out_nodes.back();
-            n.left_child = index + 1;
-            n.right_child = (space_axis << 30) + index + 2;
+            bvh_node_t &n = out_nodes[range.node_index];
+            const uint32_t left_index = next_node_index, right_index = next_node_index + 1;
+            next_node_index += 2;
+            n.left_child = left_index;
+            n.right_child = (space_axis << 30) + right_index;
             memcpy(&n.bbox_min[0], value_ptr(bbox_min), 3 * sizeof(float));
             memcpy(&n.bbox_max[0], value_ptr(bbox_max), 3 * sizeof(float));
-            prim_lists.emplace_front(std::move(split_data.left_indices), split_data.left_bounds[0],
-                                     split_data.left_bounds[1]);
-            prim_lists.emplace_front(std::move(split_data.right_indices), split_data.right_bounds[0],
-                                     split_data.right_bounds[1]);
 
-            num_nodes += 2;
+            out_nodes.emplace_back();
+            out_nodes.emplace_back();
+
+            auto &left_child = node_stack.emplace_back(split.left_start, split.left_end, left_index,
+                                                       split.left_bounds[0], split.left_bounds[1], range.depth + 1);
+            auto &right_child = node_stack.emplace_back(split.right_start, split.right_end, right_index,
+                                                        split.right_bounds[0], split.right_bounds[1], range.depth + 1);
+            const int child_spatial_depth = range.spatial_depth + (split.spatial ? 1 : 0);
+            const int child_dups = range.duplicates +
+                                   int((split.left_end - split.left_start) + (split.right_end - split.right_start)) -
+                                   int(range.end - range.start);
+            left_child.spatial_depth = right_child.spatial_depth = child_spatial_depth;
+            left_child.duplicates = right_child.duplicates = child_dups;
         }
     }
 
     return uint32_t(out_nodes.size() - root_node_index);
 }
 
-uint32_t Ray::PreprocessPrims_HLBVH(Span<const prim_t> prims, std::vector<bvh_node_t> &out_nodes,
-                                    std::vector<uint32_t> &out_indices) {
+uint32_t Ray::PreprocessPrims_HLBVH(Span<const prim_t> prims, const bvh_settings_t &s,
+                                    std::vector<bvh_node_t> &out_nodes, std::vector<uint32_t> &out_indices) {
+    if (prims.empty()) {
+        return 0;
+    }
+
     std::vector<uint32_t> morton_codes(prims.size());
 
     Ref::fvec4 whole_min = {FLT_MAX, FLT_MAX, FLT_MAX, 0.0f}, whole_max = {-FLT_MAX, -FLT_MAX, -FLT_MAX, 0.0f};
 
-    const auto indices_start = uint32_t(out_indices.size());
-    out_indices.reserve(out_indices.size() + prims.size());
-
     for (uint32_t j = 0; j < uint32_t(prims.size()); j++) {
         whole_min = min(whole_min, prims[j].bbox_min);
         whole_max = max(whole_max, prims[j].bbox_max);
-
-        out_indices.push_back(j);
     }
 
-    uint32_t *indices = &out_indices[indices_start];
+    // Leaves copy their (alignment-padded) index runs to the tail of out_indices, so the
+    // Morton-sorted primitive array must live separately
+    std::vector<uint32_t> sorted_indices(prims.size());
+    out_indices.reserve(out_indices.size() + prims.size() * 2);
 
     const Ref::fvec4 scale = float(1 << BitsPerDim) / (whole_max - whole_min + FLT_EPSILON);
+    const uint32_t max_code = (1u << BitsPerDim) - 1;
 
     // compute morton codes
     for (int i = 0; i < int(prims.size()); i++) {
         const Ref::fvec4 center = 0.5f * (prims[i].bbox_min + prims[i].bbox_max);
         const Ref::fvec4 code = (center - whole_min) * scale;
 
-        const auto x = uint32_t(code.get<0>()), y = uint32_t(code.get<1>()), z = uint32_t(code.get<2>());
+        const auto x = std::min(uint32_t(code.get<0>()), max_code);
+        const auto y = std::min(uint32_t(code.get<1>()), max_code);
+        const auto z = std::min(uint32_t(code.get<2>()), max_code);
 
         morton_codes[i] = EncodeMorton3(x, y, z);
     }
 
-    sort_mort_codes(&morton_codes[0], morton_codes.size(), indices);
+    sort_mort_codes(&morton_codes[0], morton_codes.size(), &sorted_indices[0]);
 
     struct treelet_t {
         uint32_t index, count;
@@ -627,8 +691,8 @@ uint32_t Ray::PreprocessPrims_HLBVH(Span<const prim_t> prims, std::vector<bvh_no
     // Build bottom-level hierarchy from each treelet using LBVH
     const int start_bit = 29 - 12;
     for (treelet_t &tr : treelets) {
-        tr.node_index = EmitLBVH(prims.data(), indices, &morton_codes[0], tr.index, tr.count, indices_start, start_bit,
-                                 bottom_nodes);
+        tr.node_index = EmitLBVH(prims.data(), &sorted_indices[0], &morton_codes[0], tr.index, tr.count, out_indices,
+                                 s.primitive_alignment, start_bit, bottom_nodes);
     }
 
     aligned_vector<prim_t> top_prims;
@@ -645,15 +709,15 @@ uint32_t Ray::PreprocessPrims_HLBVH(Span<const prim_t> prims, std::vector<bvh_no
 
     std::vector<uint32_t> top_indices;
 
-    // Force spliting until each primitive will be in separate leaf node
-    bvh_settings_t s;
-    s.oversplit_threshold = -1.0f;
-    s.allow_spatial_splits = false;
-    s.min_primitives_in_leaf = 1;
+    // Force splitting until each primitive will be in separate leaf node
+    bvh_settings_t top_s;
+    top_s.oversplit_threshold = -1.0f;
+    top_s.allow_spatial_splits = false;
+    top_s.min_primitives_in_leaf = 1;
 
     // Build top level hierarchy using SAH
     [[maybe_unused]] const uint32_t new_nodes_count =
-        PreprocessPrims_SAH({&top_prims[0], top_prims.size()}, {}, s, out_nodes, top_indices);
+        PreprocessPrims_SAH({&top_prims[0], top_prims.size()}, {}, top_s, out_nodes, top_indices);
 
     auto bottom_nodes_start = uint32_t(out_nodes.size());
 
@@ -856,6 +920,240 @@ uint32_t Ray::FlattenBVH_r(Span<const bvh_node_t> nodes, const uint32_t node_ind
     return new_node_index;
 }
 
+// Copy one leaf's 8-triangle block into the gather output (contiguous per parent).
+static void gather_leaf_block(Ray::compact_leaf_gather_t &g, const uint32_t prim_index) {
+    const uint32_t src = prim_index & Ray::PRIM_INDEX_BITS;
+    assert(src % 8 == 0);
+    assert(src + 8 <= g.in_tri_indices.size());
+    assert(src / 8 < g.in_mtris.size());
+    for (int k = 0; k < 8; ++k) {
+        g.out_tri_indices.push_back(g.in_tri_indices[src + k]);
+    }
+    g.out_mtris.push_back(g.in_mtris[src / 8]);
+}
+
+template <typename NodeT>
+uint32_t Ray::FlattenCompactBVH_r(Span<const bvh_node_t> nodes, const uint32_t node_index,
+                                  aligned_vector<NodeT> &out_nodes, std::vector<uint32_t> &out_leaf_prims,
+                                  Ray::compact_leaf_gather_t *gather, const int at_index, const uint32_t depth) {
+    const bvh_node_t &cur_node = nodes[node_index];
+
+    // The compressed traversal stack (REF) holds at most one entry per level of the path and
+    // TraversalStack allows StackSize-1 entries - catch too-deep trees at build time instead
+    // of relying on a ray hitting the overflow assert during rendering.
+    assert(depth < uint32_t(MAX_STACK_SIZE) && "cwbvh tree too deep for the compressed traversal stack");
+
+    // allocate new node (or use the slot pre-reserved by our parent for contiguous children)
+    uint32_t new_node_index;
+    if (at_index >= 0) {
+        new_node_index = uint32_t(at_index);
+    } else {
+        new_node_index = uint32_t(out_nodes.size());
+        out_nodes.emplace_back();
+    }
+
+    if (cur_node.prim_index & LEAF_NODE_BIT) {
+        // Single leaf tree - wrap it into a regular internal node to make sure root node is never a leaf
+        NodeT &new_node = out_nodes[new_node_index];
+        new_node.child_base_imask = 0;
+        if (gather) {
+            new_node.prim_base = uint32_t(gather->out_tri_indices.size());
+            gather_leaf_block(*gather, cur_node.prim_index);
+        } else {
+            new_node.prim_base = uint32_t(out_leaf_prims.size());
+            out_leaf_prims.push_back(cur_node.prim_index);
+        }
+        new_node.meta4[0] = 0x40u; // slot 0: leaf child, rank 0
+        new_node.meta4[1] = 0;
+        memcpy(new_node.bbox_min, cur_node.bbox_min, 3 * sizeof(float));
+        for (int j = 0; j < 3; ++j) {
+            new_node.ch_bbox_min[j][0] = 0;
+            new_node.ch_bbox_max[j][0] = 0xff;
+        }
+        for (int j = 1; j < 8; ++j) {
+            // Init as infinite bounding box
+            new_node.ch_bbox_min[0][j] = new_node.ch_bbox_min[1][j] = new_node.ch_bbox_min[2][j] = 0xff;
+            new_node.ch_bbox_max[0][j] = new_node.ch_bbox_max[1][j] = new_node.ch_bbox_max[2][j] = 0;
+        }
+        return new_node_index;
+    }
+
+    // Gather children 2 levels deep
+
+    uint32_t children[8];
+    int children_count = 0;
+
+    const bvh_node_t &child0 = nodes[cur_node.left_child];
+
+    if (child0.prim_index & LEAF_NODE_BIT) {
+        children[children_count++] = cur_node.left_child & LEFT_CHILD_BITS;
+    } else {
+        const bvh_node_t &child00 = nodes[child0.left_child];
+        const bvh_node_t &child01 = nodes[child0.right_child & RIGHT_CHILD_BITS];
+
+        if (child00.prim_index & LEAF_NODE_BIT) {
+            children[children_count++] = child0.left_child & LEFT_CHILD_BITS;
+        } else {
+            children[children_count++] = child00.left_child;
+            children[children_count++] = child00.right_child & RIGHT_CHILD_BITS;
+        }
+
+        if (child01.prim_index & LEAF_NODE_BIT) {
+            children[children_count++] = child0.right_child & RIGHT_CHILD_BITS;
+        } else {
+            children[children_count++] = child01.left_child;
+            children[children_count++] = child01.right_child & RIGHT_CHILD_BITS;
+        }
+    }
+
+    const bvh_node_t &child1 = nodes[cur_node.right_child & RIGHT_CHILD_BITS];
+
+    if (child1.prim_index & LEAF_NODE_BIT) {
+        children[children_count++] = cur_node.right_child & RIGHT_CHILD_BITS;
+    } else {
+        const bvh_node_t &child10 = nodes[child1.left_child];
+        const bvh_node_t &child11 = nodes[child1.right_child & RIGHT_CHILD_BITS];
+
+        if (child10.prim_index & LEAF_NODE_BIT) {
+            children[children_count++] = child1.left_child & LEFT_CHILD_BITS;
+        } else {
+            children[children_count++] = child10.left_child;
+            children[children_count++] = child10.right_child & RIGHT_CHILD_BITS;
+        }
+
+        if (child11.prim_index & LEAF_NODE_BIT) {
+            children[children_count++] = child1.right_child & RIGHT_CHILD_BITS;
+        } else {
+            children[children_count++] = child11.left_child;
+            children[children_count++] = child11.right_child & RIGHT_CHILD_BITS;
+        }
+    }
+
+    // Sort children in morton order
+    Ref::fvec3 children_centers[8], whole_box_min = {FLT_MAX}, whole_box_max = {-FLT_MAX};
+    for (int i = 0; i < children_count; i++) {
+        children_centers[i] =
+            0.5f * (Ref::fvec3{nodes[children[i]].bbox_min} + Ref::fvec3{nodes[children[i]].bbox_max});
+        whole_box_min = min(whole_box_min, children_centers[i]);
+        whole_box_max = max(whole_box_max, children_centers[i]);
+    }
+
+    whole_box_max += Ref::fvec3{0.001f};
+
+    const Ref::fvec3 scale = 2.0f / (whole_box_max - whole_box_min);
+
+    uint32_t sorted_children[8] = {0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+                                   0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff};
+    for (int i = 0; i < children_count; i++) {
+        Ref::fvec3 code = (children_centers[i] - whole_box_min) * scale;
+
+        const auto x = uint32_t(code[0]), y = uint32_t(code[1]), z = uint32_t(code[2]);
+
+        uint32_t mort = (z << 2) | (y << 1) | (x << 0);
+
+        while (sorted_children[mort] != 0xffffffff) {
+            mort = (mort + 1) % 8;
+        }
+
+        sorted_children[mort] = children[i];
+    }
+
+    // NOTE: 'new_node' must not be held across recursive calls - out_nodes can reallocate!
+    float node_min[3], node_max[3];
+    int8_t node_exp[3];
+    memcpy(node_min, cur_node.bbox_min, 3 * sizeof(float));
+    memcpy(node_max, cur_node.bbox_max, 3 * sizeof(float));
+    pow2Extents(node_min, node_max, node_exp);
+
+    uint8_t new_ch_min[3][8], new_ch_max[3][8];
+
+    // Implicit child addressing (CWBVH paper): pre-reserve contiguous slots for the internal
+    // children, in slot order, so child i resolves to child_base + popc(internal slots below i).
+    uint8_t internal_mask = 0;
+    int internal_count = 0;
+    for (int i = 0; i < 8; i++) {
+        if (sorted_children[i] != 0xffffffff && !(nodes[sorted_children[i]].prim_index & LEAF_NODE_BIT)) {
+            internal_mask |= uint8_t(1 << i);
+            ++internal_count;
+        }
+    }
+    const uint32_t child_base = uint32_t(out_nodes.size());
+    out_nodes.resize(size_t(child_base) + size_t(internal_count));
+
+    // meta4 packing (CWBVH paper): leaf primitive references go to out_leaf_prims, contiguous
+    // per parent in slot order; with a gather, the leaf 8-triangle blocks are copied into
+    // out_tri_indices/out_mtris instead and child refs become prim_base + 8 * rank.
+    const uint32_t prim_base = gather ? uint32_t(gather->out_tri_indices.size()) : uint32_t(out_leaf_prims.size());
+    uint8_t meta_bytes[8] = {};
+    int leaf_rank = 0;
+    for (int i = 0; i < 8; i++) {
+        if (sorted_children[i] == 0xffffffff) {
+            continue;
+        }
+        if (nodes[sorted_children[i]].prim_index & LEAF_NODE_BIT) {
+            if (gather) {
+                gather_leaf_block(*gather, nodes[sorted_children[i]].prim_index);
+            } else {
+                out_leaf_prims.push_back(nodes[sorted_children[i]].prim_index);
+            }
+            meta_bytes[i] = uint8_t(0x40 | leaf_rank++);
+        } else {
+            meta_bytes[i] = uint8_t(0x80 | i);
+        }
+    }
+    assert(leaf_rank <= 0x3f);
+
+    for (int i = 0; i < 8; i++) {
+        if (sorted_children[i] == 0xffffffff) {
+            // Init as infinite bounding box
+            new_ch_min[0][i] = new_ch_min[1][i] = new_ch_min[2][i] = 0xff;
+            new_ch_max[0][i] = new_ch_max[1][i] = new_ch_max[2][i] = 0;
+            continue;
+        }
+
+        const bvh_node_t &child = nodes[sorted_children[i]];
+
+        for (int j = 0; j < 3; ++j) {
+            new_ch_min[j][i] = uint8_t(floorf(quantize(child.bbox_min[j], node_min[j], node_max[j])));
+            new_ch_max[j][i] = uint8_t(ceilf(quantize(child.bbox_max[j], node_min[j], node_max[j])));
+            // valid scene children always have finite boxes - the compacted traversal relies on
+            // this (no degenerate 0xff/0x00 'infinite box' encoding outside the light tree)
+            assert(new_ch_min[j][i] <= new_ch_max[j][i]);
+        }
+    }
+
+    // Recurse after this node's children arrays are laid out; the internal-child slots were
+    // pre-reserved above, so the recursion cannot move them (never hold a reference across it).
+    int child_rank = 0;
+    for (int i = 0; i < 8; i++) {
+        if (sorted_children[i] != 0xffffffff && !(nodes[sorted_children[i]].prim_index & LEAF_NODE_BIT)) {
+            FlattenCompactBVH_r(nodes, sorted_children[i], out_nodes, out_leaf_prims, gather,
+                                int(child_base + child_rank), depth + 1);
+            ++child_rank;
+        }
+    }
+
+    NodeT &new_node = out_nodes[new_node_index];
+    assert(child_rank == internal_count);
+    // child_base lives in the low 24 bits of the packed word
+    assert(child_base < (1u << 24));
+    new_node.child_base_imask = child_base | (uint32_t(internal_mask) << 24);
+    new_node.prim_base = prim_base;
+    new_node.meta4[0] = uint32_t(meta_bytes[0]) | (uint32_t(meta_bytes[1]) << 8) | (uint32_t(meta_bytes[2]) << 16) |
+                        (uint32_t(meta_bytes[3]) << 24);
+    new_node.meta4[1] = uint32_t(meta_bytes[4]) | (uint32_t(meta_bytes[5]) << 8) | (uint32_t(meta_bytes[6]) << 16) |
+                        (uint32_t(meta_bytes[7]) << 24);
+    memcpy(new_node.bbox_min, node_min, 3 * sizeof(float));
+    memcpy(new_node.ch_exp, node_exp, 3);
+    new_node.ch_exp[3] = 0;
+    for (int j = 0; j < 3; ++j) {
+        memcpy(new_node.ch_bbox_min[j], new_ch_min[j], 8);
+        memcpy(new_node.ch_bbox_max[j], new_ch_max[j], 8);
+    }
+
+    return new_node_index;
+}
+
 uint32_t Ray::FlattenLightBVH_r(Span<const light_bvh_node_t> nodes, const uint32_t node_index,
                                 aligned_vector<light_wbvh_node_t> &out_nodes) {
     const light_bvh_node_t &cur_node = nodes[node_index];
@@ -1006,24 +1304,46 @@ uint32_t Ray::FlattenLightBVH_r(Span<const light_bvh_node_t> nodes, const uint32
     return new_node_index;
 }
 
+template <typename NodeT>
 uint32_t Ray::FlattenLightBVH_r(Span<const light_bvh_node_t> nodes, const uint32_t node_index,
-                                aligned_vector<light_cwbvh_node_t> &out_nodes) {
+                                aligned_vector<NodeT> &out_nodes, std::vector<uint32_t> &out_leaf_lights,
+                                const int at_index, const uint32_t depth, const bool pow2_quant) {
     const light_bvh_node_t &cur_node = nodes[node_index];
 
-    // allocate new node
-    const auto new_node_index = uint32_t(out_nodes.size());
-    out_nodes.emplace_back();
+    assert(depth < uint32_t(MAX_STACK_SIZE) && "light tree too deep for the compressed traversal stack");
+
+    // allocate new node (or use the slot pre-reserved by our parent for contiguous children)
+    uint32_t new_node_index;
+    if (at_index >= 0) {
+        new_node_index = uint32_t(at_index);
+    } else {
+        new_node_index = uint32_t(out_nodes.size());
+        out_nodes.emplace_back();
+    }
 
     if (cur_node.prim_index & LEAF_NODE_BIT) {
-        light_cwbvh_node_t &new_node = out_nodes[new_node_index];
+        // Single light tree - wrap the light into a root node so the root is never a leaf reference;
+        // everywhere else the leaf level is collapsed by the parent (see below)
+        NodeT &new_node = out_nodes[new_node_index];
+
+        new_node.child_base_imask = 0;
+        new_node.prim_base = uint32_t(out_leaf_lights.size());
+        out_leaf_lights.push_back(cur_node.prim_index);
+        new_node.meta4[0] = 0x40u; // slot 0: leaf, rank 0
+        new_node.meta4[1] = 0;
+        if (pow2_quant && cur_node.bbox_min[0] > -MAX_DIST) {
+            // the whole-box child encoding (0/255) must decode conservatively under the pow2 step
+            float bmin[3], bmax[3];
+            memcpy(bmin, cur_node.bbox_min, 3 * sizeof(float));
+            memcpy(bmax, cur_node.bbox_max, 3 * sizeof(float));
+            pow2Extents(bmin, bmax, new_node.ch_exp);
+        } else {
+            memset(new_node.ch_exp, 0, sizeof(new_node.ch_exp));
+        }
 
         new_node.bbox_min[0] = cur_node.bbox_min[0];
         new_node.bbox_min[1] = cur_node.bbox_min[1];
         new_node.bbox_min[2] = cur_node.bbox_min[2];
-
-        new_node.bbox_max[0] = cur_node.bbox_max[0];
-        new_node.bbox_max[1] = cur_node.bbox_max[1];
-        new_node.bbox_max[2] = cur_node.bbox_max[2];
 
         if (cur_node.bbox_min[0] > -MAX_DIST) {
             // Init as whole bounding box
@@ -1035,13 +1355,21 @@ uint32_t Ray::FlattenLightBVH_r(Span<const light_bvh_node_t> nodes, const uint32
             new_node.ch_bbox_max[0][0] = new_node.ch_bbox_max[1][0] = new_node.ch_bbox_max[2][0] = 0;
         }
 
-        new_node.child[0] = cur_node.prim_index;
-        new_node.child[1] = cur_node.prim_count;
+        for (int j = 1; j < 8; ++j) {
+            // Init as invalid bounding box
+            new_node.ch_bbox_min[0][j] = new_node.ch_bbox_min[1][j] = new_node.ch_bbox_min[2][j] = 0xff;
+            new_node.ch_bbox_max[0][j] = new_node.ch_bbox_max[1][j] = new_node.ch_bbox_max[2][j] = 0xff;
+            // Init as zero light
+            new_node.ch_bitmask[j] = 0;
+            new_node.flux[j] = 0;
+            new_node.axis[j] = 0;
+            new_node.cos_omega_ne[j] = 0;
+        }
 
         new_node.ch_bitmask[0] = cur_node.bitmask;
-        new_node.flux[0] = cur_node.flux;
-        new_node.axis[0] = EncodeOctDir(cur_node.axis);
-        new_node.cos_omega_ne[0] = encode_cosines(cosf(cur_node.omega_n), fmaxf(cosf(cur_node.omega_e), 0.0f));
+        new_node.flux[0] = encode_flux(cur_node.flux, cur_node.flux);
+        new_node.axis[0] = EncodeOctDir8(cur_node.axis);
+        new_node.cos_omega_ne[0] = encode_cosines8(cosf(cur_node.omega_n), fmaxf(cosf(cur_node.omega_e), 0.0f));
 
         return new_node_index;
     }
@@ -1131,22 +1459,86 @@ uint32_t Ray::FlattenLightBVH_r(Span<const light_bvh_node_t> nodes, const uint32
         sorted_children[mort] = children[i];
     }
 
-    uint32_t new_children[8];
+    // CWBVH-style pow2 quantization (REF light trees): expand the max corner so the per-axis
+    // quantization step is a power of two and store the exponent; the legacy ext/255 path
+    // (SIMD/GPU) keeps ch_exp zero. Infinite children keep the 0xff/0x00 sentinel either way.
+    int8_t node_exp[3] = {0, 0, 0};
+    if (pow2_quant) {
+        float bmin[3], bmax[3];
+        memcpy(bmin, value_ptr(all_box_min), 3 * sizeof(float));
+        memcpy(bmax, value_ptr(all_box_max), 3 * sizeof(float));
+        pow2Extents(bmin, bmax, node_exp);
+        all_box_min = Ref::fvec3{bmin[0], bmin[1], bmin[2]};
+        all_box_max = Ref::fvec3{bmax[0], bmax[1], bmax[2]};
+    }
+
+    // Implicit child addressing (CWBVH paper): pre-reserve contiguous slots for the internal
+    // children, in slot order, so child i resolves to child_base + popc(internal slots below i).
+    uint8_t internal_mask = 0;
+    int internal_count = 0;
     for (int i = 0; i < 8; i++) {
-        if (sorted_children[i] != 0xffffffff) {
-            new_children[i] = FlattenLightBVH_r(nodes, sorted_children[i], out_nodes);
+        if (sorted_children[i] != 0xffffffff && !(nodes[sorted_children[i]].prim_index & LEAF_NODE_BIT)) {
+            internal_mask |= uint8_t(1 << i);
+            ++internal_count;
+        }
+    }
+    const uint32_t child_base = uint32_t(out_nodes.size());
+    out_nodes.resize(size_t(child_base) + size_t(internal_count));
+
+    // meta4 packing (CWBVH paper): leaf light references go to out_leaf_lights, contiguous
+    // per parent in slot order (light_leaf_prims[prim_base + rank]).
+    const uint32_t prim_base = uint32_t(out_leaf_lights.size());
+    uint8_t meta_bytes[8] = {};
+    int leaf_rank = 0;
+
+    int child_rank = 0;
+    for (int i = 0; i < 8; i++) {
+        if (sorted_children[i] == 0xffffffff) {
+            continue;
+        }
+        const light_bvh_node_t &child = nodes[sorted_children[i]];
+        if (child.prim_index & LEAF_NODE_BIT) {
+            // Collapse leaf level - lights are referenced directly by their parents
+            // (all light leaves hold exactly one light, so no wrapper node is emitted)
+            assert(child.prim_count == 1);
+            out_leaf_lights.push_back(child.prim_index);
+            meta_bytes[i] = uint8_t(0x40 | leaf_rank++);
         } else {
-            new_children[i] = 0x7fffffff;
+            // the pre-reserved slot - the recursion below writes the node there
+            ++child_rank;
+            meta_bytes[i] = uint8_t(0x80 | i);
+        }
+    }
+    assert(leaf_rank <= 0x3f);
+    assert(child_rank == internal_count);
+
+    // Recurse after this node's children arrays are laid out; the internal-child slots were
+    // pre-reserved above, so the recursion cannot move them (never hold a reference across it).
+    child_rank = 0;
+    for (int i = 0; i < 8; i++) {
+        if (sorted_children[i] != 0xffffffff && !(nodes[sorted_children[i]].prim_index & LEAF_NODE_BIT)) {
+            FlattenLightBVH_r(nodes, sorted_children[i], out_nodes, out_leaf_lights, int(child_base + child_rank),
+                              depth + 1, pow2_quant);
+            ++child_rank;
         }
     }
 
-    light_cwbvh_node_t &new_node = out_nodes[new_node_index];
+    NodeT &new_node = out_nodes[new_node_index];
+    // child_base lives in the low 24 bits of the packed word
+    assert(child_base < (1u << 24));
+    new_node.child_base_imask = child_base | (uint32_t(internal_mask) << 24);
+    new_node.prim_base = prim_base;
+    new_node.meta4[0] = uint32_t(meta_bytes[0]) | (uint32_t(meta_bytes[1]) << 8) | (uint32_t(meta_bytes[2]) << 16) |
+                        (uint32_t(meta_bytes[3]) << 24);
+    new_node.meta4[1] = uint32_t(meta_bytes[4]) | (uint32_t(meta_bytes[5]) << 8) | (uint32_t(meta_bytes[6]) << 16) |
+                        (uint32_t(meta_bytes[7]) << 24);
     memcpy(new_node.bbox_min, value_ptr(all_box_min), 3 * sizeof(float));
-    memcpy(new_node.bbox_max, value_ptr(all_box_max), 3 * sizeof(float));
-    memcpy(new_node.child, new_children, sizeof(new_children));
+    // light trees: pow2 exponent when pow2_quant, otherwise the ext/255 dequantization (no exponent)
+    memcpy(new_node.ch_exp, node_exp, 3);
+    new_node.ch_exp[3] = 0;
 
     for (int i = 0; i < 8; i++) {
-        if (new_children[i] != 0x7fffffff) {
+        if (sorted_children[i] != 0xffffffff) {
             const light_bvh_node_t &child = nodes[sorted_children[i]];
 
             if (child.bbox_min[0] > -MAX_DIST) {
@@ -1169,16 +1561,16 @@ uint32_t Ray::FlattenLightBVH_r(Span<const light_bvh_node_t> nodes, const uint32
                 new_node.ch_bbox_max[0][i] = new_node.ch_bbox_max[1][i] = new_node.ch_bbox_max[2][i] = 0;
             }
             new_node.ch_bitmask[i] = child.bitmask;
-            new_node.flux[i] = child.flux;
-            new_node.axis[i] = EncodeOctDir(child.axis);
-            new_node.cos_omega_ne[i] = encode_cosines(cosf(child.omega_n), fmaxf(cosf(child.omega_e), 0.0f));
+            new_node.flux[i] = encode_flux(child.flux, cur_node.flux);
+            new_node.axis[i] = EncodeOctDir8(child.axis);
+            new_node.cos_omega_ne[i] = encode_cosines8(cosf(child.omega_n), fmaxf(cosf(child.omega_e), 0.0f));
         } else {
             // Init as invalid bounding box
             new_node.ch_bbox_min[0][i] = new_node.ch_bbox_min[1][i] = new_node.ch_bbox_min[2][i] = 0xff;
             new_node.ch_bbox_max[0][i] = new_node.ch_bbox_max[1][i] = new_node.ch_bbox_max[2][i] = 0xff;
             // Init as zero light
             new_node.ch_bitmask[i] = 0;
-            new_node.flux[i] = 0.0f;
+            new_node.flux[i] = 0;
             new_node.axis[i] = 0;
             new_node.cos_omega_ne[i] = 0;
         }
@@ -1186,6 +1578,15 @@ uint32_t Ray::FlattenLightBVH_r(Span<const light_bvh_node_t> nodes, const uint32
 
     return new_node_index;
 }
+
+template uint32_t Ray::FlattenCompactBVH_r<Ray::cwbvh_node_t>(Span<const Ray::bvh_node_t>, uint32_t,
+                                                              aligned_vector<Ray::cwbvh_node_t> &,
+                                                              std::vector<uint32_t> &, Ray::compact_leaf_gather_t *,
+                                                              const int, const uint32_t);
+template uint32_t Ray::FlattenLightBVH_r<Ray::light_cwbvh_node_t>(Span<const Ray::light_bvh_node_t>, uint32_t,
+                                                                  aligned_vector<Ray::light_cwbvh_node_t> &,
+                                                                  std::vector<uint32_t> &, const int, const uint32_t,
+                                                                  const bool);
 
 uint32_t Ray::ConvertToBVH2(Span<const bvh_node_t> nodes, std::vector<bvh2_node_t> &out_nodes) {
     const uint32_t out_index = uint32_t(out_nodes.size());

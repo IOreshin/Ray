@@ -42,6 +42,23 @@ template <> class fixed_size_simd<float, 4> {
     force_inline explicit fixed_size_simd(const float *f) { vec_ = _mm_loadu_ps(f); }
     force_inline fixed_size_simd(const float *f, vector_aligned_tag) { vec_ = _mm_load_ps(f); }
 
+#if defined(USE_AVX2) || defined(USE_AVX512)
+    static force_inline fixed_size_simd vectorcall load_f16(const unsigned short *p) {
+        return fixed_size_simd(_mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)p)));
+    }
+    force_inline void vectorcall store_f16(unsigned short *p) const {
+        _mm_storel_epi64((__m128i *)p, _mm_cvtps_ph(vec_, _MM_FROUND_TO_NEAREST_INT));
+    }
+#else
+    static force_inline fixed_size_simd vectorcall load_f16(const unsigned short *p) {
+        return fixed_size_simd{_mm_setr_ps(float16::f16_to_f32(p[0]), float16::f16_to_f32(p[1]),
+                                           float16::f16_to_f32(p[2]), float16::f16_to_f32(p[3]))};
+    }
+    force_inline void vectorcall store_f16(unsigned short *p) const {
+        UNROLLED_FOR(i, 4, { p[i] = float16::f32_to_f16(comp_[i]); })
+    }
+#endif
+
     force_inline float operator[](const int i) const { return comp_[i]; }
 
     force_inline float operator[](const long i) const { return operator[](int(i)); }
@@ -450,6 +467,28 @@ template <> class fixed_size_simd<int, 4> {
     }
 
     force_inline explicit vectorcall operator fixed_size_simd<float, 4>() const { return _mm_cvtepi32_ps(vec_); }
+
+    // Load 4 bytes and expand each into a separate 32-bit lane
+    static force_inline fixed_size_simd<int, 4> vectorcall load_u8x4(const uint8_t *p) {
+#if defined(USE_SSE41)
+        return _mm_cvtepu8_epi32(_mm_cvtsi32_si128(*(const int *)p));
+#else
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i b = _mm_cvtsi32_si128(*(const int *)p);
+        const __m128i w = _mm_unpacklo_epi8(b, zero);
+        return _mm_unpacklo_epi16(w, zero);
+#endif
+    }
+
+    // Load 4 16-bit values and expand each into a separate 32-bit lane
+    static force_inline fixed_size_simd<int, 4> vectorcall load_u16x4(const uint16_t *p) {
+#if defined(USE_SSE41)
+        return _mm_cvtepu16_epi32(_mm_loadl_epi64((const __m128i *)p));
+#else
+        const __m128i zero = _mm_setzero_si128();
+        return _mm_unpacklo_epi16(_mm_loadl_epi64((const __m128i *)p), zero);
+#endif
+    }
 
     force_inline explicit vectorcall operator fixed_size_simd<unsigned, 4>() const;
 
@@ -928,7 +967,7 @@ template <> class fixed_size_simd<unsigned, 4> {
     }
 
     friend force_inline fixed_size_simd<unsigned, 4> vectorcall srli(const fixed_size_simd<unsigned, 4> v1,
-                                                                      const unsigned v2) {
+                                                                     const unsigned v2) {
         return _mm_srli_epi32(v1.vec_, v2);
     }
 

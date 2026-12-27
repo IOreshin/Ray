@@ -1,8 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_KHR_shader_subgroup_ballot : require
 
 #include "shade_interface.h"
+#include "bucket_common.h"
 #include "common.glsl"
 #include "envmap.glsl"
 #include "texture.glsl"
@@ -22,6 +24,29 @@ layout(std430, binding = HITS_BUF_SLOT) readonly buffer Hits {
 
 layout(std430, binding = RAYS_BUF_SLOT) readonly buffer Rays {
     ray_data_t g_rays[];
+};
+
+#if !PRIMARY
+layout(std430, binding = SORT_RAY_INDICES_BUF_SLOT) readonly buffer SortRayIndices {
+    uint g_sort_ray_indices[];
+};
+#endif
+
+// bucket-partitioned shade: bucket_perm maps bucket position -> slot index (sort slots for
+// secondary, pixel slots for primary); bucket_scan writes the range offsets into the scratch.
+// Every shade variant (cache-Update included) is dispatched through the partition, so all
+// variants declare these four buffers.
+layout(std430, binding = BUCKET_PERM_BUF_SLOT) readonly buffer BucketPerm {
+    uint g_bucket_perm[];
+};
+layout(std430, binding = BUCKET_SCRATCH_BUF_SLOT) readonly buffer BucketScratch {
+    uint g_bucket_scratch[];
+};
+layout(std430, binding = BUCKET_KEYS_BUF_SLOT) readonly buffer BucketKeys {
+    uint g_bucket_keys[];
+};
+layout(std430, binding = MIX_WEIGHTS_BUF_SLOT) readonly buffer MixWeights {
+    float g_mix_weights[];
 };
 
 layout(std430, binding = LIGHTS_BUF_SLOT) readonly buffer Lights {
@@ -64,7 +89,20 @@ layout(std430, binding = LIGHT_CWNODES_BUF_SLOT) readonly buffer CWNodes {
     light_cwbvh_node_t g_light_cwnodes[];
 };
 
+// light tree leaf payloads: meta4 rank -> light index (see light_cwbvh_node_t::prim_base)
+layout(std430, binding = LIGHT_LEAF_PRIMS_BUF_SLOT) readonly buffer LightLeafPrims {
+    uint g_light_leaf_prims[];
+};
+
 layout(binding = ENV_QTREE_TEX_SLOT) uniform texture2D g_env_qtree;
+
+layout(binding = SHEEN_LTC_LUT_SLOT) uniform sampler2D g_sheen_ltc_lut;
+layout(binding = GGX_E_LUT_SLOT) uniform sampler2D g_ggx_E_lut;
+layout(binding = GGX_EAVG_LUT_SLOT) uniform sampler2D g_ggx_Eavg_lut;
+layout(binding = GGX_E_GLASS_LUT_SLOT) uniform sampler3D g_ggx_E_glass_lut;
+layout(binding = GGX_E_GLASS_INV_LUT_SLOT) uniform sampler3D g_ggx_E_glass_inv_lut;
+layout(binding = GGX_EAVG_GLASS_LUT_SLOT) uniform sampler2D g_ggx_Eavg_glass_lut;
+layout(binding = GGX_EAVG_GLASS_INV_LUT_SLOT) uniform sampler2D g_ggx_Eavg_glass_inv_lut;
 
 #if CACHE_QUERY
 layout(std430, binding = CACHE_ENTRIES_BUF_SLOT) readonly buffer CacheEntries {
@@ -105,12 +143,6 @@ layout(std430, binding = OUT_RAYS_BUF_SLOT) writeonly buffer OutRays {
 layout(std430, binding = OUT_SH_RAYS_BUF_SLOT) writeonly buffer OutShRays {
     shadow_ray_t g_out_sh_rays[];
 };
-
-#if DETAILED_SKY
-layout(std430, binding = OUT_SKY_RAYS_BUF_SLOT) writeonly buffer OutSkyRays {
-    uint g_out_sky_rays[];
-};
-#endif
 
 layout(std430, binding = INOUT_COUNTERS_BUF_SLOT) buffer InoutCounters {
     uint g_inout_counters[];
@@ -174,6 +206,75 @@ vec2 calc_alpha(const float roughness, const float anisotropy, const float regul
 }
 
 float safe_sqrtf(float f) { return sqrt(max(f, 0.0)); }
+
+float F0_from_IOR(float ior) { return sqr((ior - 1.0) / (ior + 1.0)); }
+
+// F82-tint Fresnel model used by Blender/Cycles for metallic Principled BSDF
+vec3 fresnel_f82tint_B(const vec3 f0, const vec3 tint) {
+    const float f = 6.0 / 7.0;
+    const float f5 = sqr(sqr(f)) * f;
+    const vec3 f_schlick = mix(f0, vec3(1.0), f5);
+    return f_schlick * (7.0 / (f5 * f)) * (vec3(1.0) - tint);
+}
+
+vec3 fresnel_f82(const float cosi, const vec3 f0, const vec3 b) {
+    const float s = saturate(1.0 - cosi);
+    const float s5 = sqr(sqr(s)) * s;
+    const vec3 f_schlick = mix(f0, vec3(1.0), s5);
+    return saturate(f_schlick - b * (cosi * s5 * s));
+}
+
+float oren_nayar_G(const float cos_theta) {
+    if (cos_theta < 1e-6) {
+        return (0.5 * PI - 2.0 / 3.0) - cos_theta;
+    }
+    const float sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+    const float theta = portable_acosf(clamp(cos_theta, -1.0, 1.0));
+    return sin_theta * (theta - 2.0 / 3.0 - sin_theta * cos_theta) +
+           2.0 / 3.0 * (sin_theta / cos_theta) * (1.0 - sqr(sin_theta) * sin_theta);
+}
+
+void sheen_local_frame(const vec3 N, const vec3 V, out vec3 T, out vec3 B) {
+    const vec3 proj = V - N * dot(N, V);
+    const float len2 = dot(proj, proj);
+    if (len2 > 1e-8) {
+        T = proj / sqrt(len2);
+    } else {
+        T = abs(N.x) > abs(N.z) ? normalize(vec3(-N.y, N.x, 0.0)) : normalize(vec3(0.0, -N.z, N.y));
+    }
+    B = cross(N, T);
+}
+
+// Map a saturated [0,1] coordinate to a normalized texture coordinate so that hardware
+// bilinear filtering reproduces the reference lerp over index space [0, res-1].
+float lut_uv(const float coord, const float res) { return (saturate(coord) * (res - 1.0) + 0.5) / res; }
+
+vec4 sheen_ltc_lookup(const float cosNI, const float roughness) {
+    return textureLod(g_sheen_ltc_lut, vec2(lut_uv(cosNI, 32.0), lut_uv(roughness, 32.0)), 0.0);
+}
+
+float ggx_E_lookup(const float ndotv, const float rough) {
+    return textureLod(g_ggx_E_lut, vec2(lut_uv(rough, 32.0), lut_uv(ndotv, 32.0)), 0.0).x;
+}
+
+float ggx_Eavg_lookup(const float rough) {
+    return textureLod(g_ggx_Eavg_lut, vec2(lut_uv(rough, 32.0), 0.5), 0.0).x;
+}
+
+float ggx_glass_z_uv(const float ior) {
+    const float folded = (ior < 1.0) ? (1.0 / ior) : ior;
+    return lut_uv(sqrt(abs((folded - 1.0) / (folded + 1.0))), 16.0);
+}
+
+float ggx_E_glass_lookup(const float ndotv, const float rough, const float ior) {
+    const vec3 uvw = vec3(lut_uv(rough, 16.0), lut_uv(ndotv, 16.0), ggx_glass_z_uv(ior));
+    return (ior > 1.0) ? textureLod(g_ggx_E_glass_lut, uvw, 0.0).x : textureLod(g_ggx_E_glass_inv_lut, uvw, 0.0).x;
+}
+
+float ggx_Eavg_glass_lookup(const float rough, const float ior) {
+    const vec2 uv = vec2(lut_uv(rough, 16.0), ggx_glass_z_uv(ior));
+    return (ior > 1.0) ? textureLod(g_ggx_Eavg_glass_lut, uv, 0.0).x : textureLod(g_ggx_Eavg_glass_inv_lut, uv, 0.0).x;
+}
 
 // Taken from Cycles
 vec3 ensure_valid_reflection(vec3 Ng, vec3 I, vec3 N) {
@@ -279,6 +380,12 @@ float SampleSphericalTriangle(const vec3 P, const vec3 p1, const vec3 p2, const 
     // setup spherical triangle
     const vec3 A = normalize(p1 - P), B = normalize(p2 - P), C = normalize(p3 - P);
 
+    // duplicated projected vertices (dup pos or P collinear with an edge) degrade the angle algebra
+    // (area becomes a garbage passing angle) and make the s/t divisions hit exact 0/0
+    if (dot(A, B) >= 1.0 || dot(A, C) >= 1.0 || dot(B, C) >= 1.0) {
+        return 0.0;
+    }
+
     // calculate internal angles of spherical triangle: alpha, beta and gamma
     const vec3 BA = orthogonalize(A, B - A);
     const vec3 CA = orthogonalize(A, C - A);
@@ -291,8 +398,12 @@ float SampleSphericalTriangle(const vec3 P, const vec3 p1, const vec3 p2, const 
     const float beta = angle_between(AB, CB);
     const float gamma = angle_between(BC, AC);
 
-    const float area = alpha + beta + gamma - PI;
-    if (area <= SPHERICAL_AREA_THRESHOLD) {
+    // solid angle: atan2 form; when P ~ in the light plane num/den are cancellation residue -> keep the (exact) excess form
+    const float num = abs(dot(A, cross(B, C)));
+    const float den = 1.0 + dot(A, B) + dot(B, C) + dot(A, C);
+    const float excess = alpha + beta + gamma - PI;
+    const float area = (num * num + den * den >= 1e-6) ? 2.0 * portable_atan2f(num, den) : excess;
+    if (!(area > SPHERICAL_AREA_THRESHOLD)) {
         return 0.0;
     }
 
@@ -315,7 +426,8 @@ float SampleSphericalTriangle(const vec3 P, const vec3 p1, const vec3 p2, const 
 
     // Compute the s coordinate as normalized arc length from A to C_s
     const float denom = (v * p + u * q) * sincos_alpha[0];
-    const float a1 = ((v * q - u * p) * sincos_alpha[1] - v) / denom;
+    // exact-zero denoms (coplanar/edge degenerates) do occur here: ratio 0 reproduces the guarded +-0 quotient
+    const float a1 = denom != 0.0 ? (((v * q - u * p) * sincos_alpha[1] - v) / denom) : 0.0;
     const float s = (1.0 / b) * portable_acosf(clamp(a1, -1.0, 1.0));
 
     // Compute the third vertex of the sub - triangle
@@ -325,7 +437,8 @@ float SampleSphericalTriangle(const vec3 P, const vec3 p1, const vec3 p2, const 
     const float b0 = dot(C_s, B);
     const float denom2 = portable_acosf(clamp(b0, -1.0, 1.0));
     const float c0 = 1.0 - Xi.y * (1.0 - dot(C_s, B));
-    const float t = portable_acosf(clamp(c0, -1.0, 1.0)) / denom2;
+    // C_s landing on B gives denom2 == 0 with an always-0 numerator (portable_acosf(1) == 0): keep t = 0 out of 0/0
+    const float t = denom2 != 0.0 ? portable_acosf(clamp(c0, -1.0, 1.0)) / denom2 : 0.0;
 
     // Construct the corresponding point on the sphere.
     out_dir = slerp(B, C_s, t);
@@ -361,25 +474,27 @@ float SampleSphericalRectangle(const vec3 P, const vec3 light_pos, const vec3 ax
     const vec4 diff = vec4(x0, y1, x1, y0) - vec4(x1, y0, x0, y1);
     vec4 nz = vec4(y0, x1, y1, x0) * diff;
     nz = nz / sqrt(z0 * z0 * diff * diff + nz * nz);
-    const float g0 = portable_acosf(clamp(-nz.x * nz.y, -1.0, 1.0));
-    const float g1 = portable_acosf(clamp(-nz.y * nz.z, -1.0, 1.0));
-    const float g2 = portable_acosf(clamp(-nz.z * nz.w, -1.0, 1.0));
-    const float g3 = portable_acosf(clamp(-nz.w * nz.x, -1.0, 1.0));
+    const float g0 = portable_asinf(clamp(-nz.x * nz.y, -1.0, 1.0));
+    const float g1 = portable_asinf(clamp(-nz.y * nz.z, -1.0, 1.0));
+    const float g2 = portable_asinf(clamp(-nz.z * nz.w, -1.0, 1.0));
+    const float g3 = portable_asinf(clamp(-nz.w * nz.x, -1.0, 1.0));
     // compute predefined constants
     const float b0 = nz.x;
     const float b1 = nz.z;
     const float b0sq = b0 * b0;
-    const float k = 2 * PI - g2 - g3;
-    // compute solid angle from internal angles
-    const float area = g0 + g1 - k;
-    if (area <= SPHERICAL_AREA_THRESHOLD) {
+    // -sum(gamma_asin): acos form subtracts 2*PI from four near-PI/2 angles -> cancellation near the gate
+    const float area = -(g0 + g1 + g2 + g3);
+    // all-|nz| saturated -> grazing (z0 << edge dists): angle algebra garbage even above the area gate
+    const vec4 nzs = nz * nz;
+    if (!(area > SPHERICAL_AREA_THRESHOLD) || min(min(nzs.x, nzs.y), min(nzs.z, nzs.w)) > 0.99999) {
         return 0.0f;
     }
 
     // compute cu
-    const float au = Xi.x * area + k;
+    // au = r*area + g2 + g3 is the old (r*area + 2*PI - g2_acos - g3_acos) - PI: sin/cos flip sign, hence + b1
+    const float au = Xi.x * area + g2 + g3;
     const vec2 sincos_au = portable_sincos(au);
-    const float fu = (sincos_au[1] * b0 - b1) / sincos_au[0];
+    const float fu = (sincos_au[1] * b0 + b1) / sincos_au[0];
     float cu = 1.0 / sqrt(fu * fu + b0sq) * (fu > 0.0 ? 1.0 : -1.0);
     cu = clamp(cu, -1.0, 1.0);
     // compute xu
@@ -402,11 +517,12 @@ float SampleSphericalRectangle(const vec3 P, const vec3 light_pos, const vec3 ax
 }
 
 struct lobe_weights_t {
-    float diffuse, specular, clearcoat, refraction;
+    float diffuse, sheen, specular, clearcoat, refraction;
 };
 
-lobe_weights_t get_lobe_weights(const float base_color_lum, const float spec_color_lum, const float specular,
-                                const float metallic, const float transmission, const float clearcoat) {
+lobe_weights_t get_lobe_weights(const float base_color_lum, const float sheen_lum, const float spec_color_lum,
+                                const float specular, const float metallic, const float transmission,
+                                const float clearcoat) {
     lobe_weights_t weights;
 
     // taken from Cycles
@@ -414,12 +530,16 @@ lobe_weights_t get_lobe_weights(const float base_color_lum, const float spec_col
     const float final_transmission = transmission * (1.0 - metallic);
     weights.specular =
         (specular != 0.0 || metallic != 0.0) ? spec_color_lum * (1.0 - final_transmission) : 0.0;
-    weights.clearcoat = 0.25 * clearcoat * (1.0 - metallic);
+    weights.clearcoat = clearcoat * (1.0 - metallic);
     weights.refraction = final_transmission * base_color_lum;
+    // sheen sits on top of the stack (like in Cycles), not attenuated by metallic/transmission
+    weights.sheen = sheen_lum;
 
-    const float total_weight = weights.diffuse + weights.specular + weights.clearcoat + weights.refraction;
+    const float total_weight =
+        weights.diffuse + weights.sheen + weights.specular + weights.clearcoat + weights.refraction;
     if (total_weight != 0.0) {
         weights.diffuse /= total_weight;
+        weights.sheen /= total_weight;
         weights.specular /= total_weight;
         weights.clearcoat /= total_weight;
         weights.refraction /= total_weight;
@@ -486,16 +606,37 @@ vec3 SampleVNDF_Hemisphere_CrossSect(const vec3 Vh, float U1, float U2) {
     return Nh;
 }
 
+// Concentric square->disk map: the return value is the disk radius (its square is the uniform radial CDF)
+// and out_dir the disk point's unit direction, so callers apply their own radial CDF with no division.
+float concentric_disk(const vec2 u, out vec2 out_dir) {
+    const vec2 s = 2.0 * u - vec2(1.0);
+
+    // s == (0, 0) exactly (u == (0.5, 0.5)) would divide by zero; any direction is valid there
+    float theta, r;
+    if (abs(s[0]) > abs(s[1])) {
+        r = s[0];
+        theta = 0.25 * PI * (s[1] / (s[0] != 0.0 ? s[0] : 1.0));
+    } else {
+        r = s[1];
+        theta = 0.5 * PI - 0.25 * PI * (s[0] / (s[1] != 0.0 ? s[1] : 1.0));
+    }
+
+    // r is signed (that is how the square's left half reaches -x): the disk point is r*(cos,sin), so the
+    // sign belongs to the direction, not the radius, or callers that use only the direction flip azimuth
+    const vec2 sincos_theta = portable_sincos(theta);
+    const float sign = (r < 0.0) ? -1.0 : 1.0;
+    out_dir = vec2(sign * sincos_theta[1], sign * sincos_theta[0]); // (cos, sin)
+    return abs(r);
+}
+
 // https://arxiv.org/pdf/2306.05044.pdf
 vec3 SampleVNDF_Hemisphere_SphCap(const vec3 Vh, const vec2 rand) {
     // sample a spherical cap in (-Vh.z, 1]
-    const float phi = 2.0f * PI * rand.x;
-    const float z = fma(1.0 - rand.y, 1.0 + Vh.z, -Vh.z);
-    const float sin_theta = sqrt(saturate(1.0 - z * z));
-    const vec2 sincos_phi = portable_sincos(phi);
-    const float x = sin_theta * sincos_phi[1];
-    const float y = sin_theta * sincos_phi[0];
-    const vec3 c = vec3(x, y, z);
+    vec2 dir;
+    const float r = concentric_disk(rand, dir);
+    const float z = fma(1.0 - r * r, 1.0 + Vh.z, -Vh.z);
+    const float radius = sqrt(saturate(1.0 - z * z));
+    const vec3 c = vec3(dir.x * radius, dir.y * radius, z);
     // normalization will be done later
     return c + Vh;
 }
@@ -503,18 +644,16 @@ vec3 SampleVNDF_Hemisphere_SphCap(const vec3 Vh, const vec2 rand) {
 // https://gpuopen.com/download/publications/Bounded_VNDF_Sampling_for_Smith-GGX_Reflections.pdf
 vec3 SampleVNDF_Hemisphere_SphCap_Bounded(const vec3 Ve, const vec3 Vh, const vec2 alpha, const vec2 rand) {
     // sample a spherical cap in (-Vh.z, 1]
-    const float phi = 2.0 * PI * rand.x;
+    vec2 dir;
+    const float r = concentric_disk(rand, dir);
     const float a = saturate(min(alpha.x, alpha.y));
     const float s = 1.0 + length(Ve.xy);
     const float a2 = a * a, s2 = s * s;
     const float k = (1.0 - a2) * s2 / (s2 + a2 * Ve.z * Ve.z);
     const float b = (Ve.z > 0.0) ? k * Vh.z : Vh.z;
-    const float z = fma(1.0 - rand.y, 1.0f + b, -b);
-    const float sin_theta = sqrt(saturate(1.0 - z * z));
-    const vec2 sincos_phi = portable_sincos(phi);
-    const float x = sin_theta * sincos_phi[1];
-    const float y = sin_theta * sincos_phi[0];
-    const vec3 c = vec3(x, y, z);
+    const float z = fma(1.0 - r * r, 1.0f + b, -b);
+    const float radius = sqrt(saturate(1.0 - z * z));
+    const vec3 c = vec3(dir.x * radius, dir.y * radius, z);
     // normalization will be done later
     return c + Vh;
 }
@@ -554,11 +693,13 @@ float GGX_VNDF_Reflection_Bounded_PDF(const float D, const vec3 view_dir_ts, con
 }
 
 // Smith shadowing function
+float G1_lambda(vec3 Ve, vec2 alpha2) {
+    return (-1.0 + sqrt(1.0 + (alpha2.x * sqr(Ve[0]) + alpha2.y * sqr(Ve[1])) / sqr(Ve[2]))) / 2.0;
+}
+
 float G1(vec3 Ve, vec2 alpha) {
-    alpha *= alpha;
-    const float delta =
-        (-1.0 + sqrt(1.0 + (alpha.x * Ve[0] * Ve[0] + alpha.y * Ve[1] * Ve[1]) / (Ve[2] * Ve[2]))) / 2.0;
-    return 1.0 / (1.0 + delta);
+    const float lambda = G1_lambda(Ve, alpha * alpha);
+    return 1.0 / (1.0 + lambda);
 }
 
 float D_GTR1(float NDotH, float a) {
@@ -670,6 +811,94 @@ float spread_attenuation(const vec3 D, const vec3 light_fwd, const float tan_hal
     return max((tan_half_spread - tan_a) * spread_normalization, 0.0);
 }
 
+// Spread-footprint sampling-domain clamp (CPU mirror: Ray::Ref::spread_clamp_rect). Shape args are
+// pre-set to the light's own; false = footprint misses the emitter -> contribution is exactly 0.
+bool spread_clamp_rect(const vec3 P, const float tan_half_spread, inout vec3 pos, inout vec3 u, inout vec3 v,
+                       inout float area) {
+    const vec3 fwd = normalize(cross(u, v));
+    const float len_u = length(u), len_v = length(v);
+    const vec3 un = u * (1.0 / len_u), vn = v * (1.0 / len_v);
+    const float t = dot(fwd, P - pos);
+    const vec3 closest = P - t * fwd;
+    const float r = t * tan_half_spread;
+    const float su = dot(un, closest - pos), sv = dot(vn, closest - pos);
+    const float min_u = max(su - r, -0.5 * len_u), max_u = min(su + r, 0.5 * len_u);
+    const float min_v = max(sv - r, -0.5 * len_v), max_v = min(sv + r, 0.5 * len_v);
+    if (min_u >= max_u || min_v >= max_v) {
+        return false;
+    }
+    const float lu = max_u - min_u, lv = max_v - min_v;
+    pos = pos + un * (0.5 * (min_u + max_u)) + vn * (0.5 * (min_v + max_v));
+    u = un * lu;
+    v = vn * lv;
+    area = lu * lv;
+    return true;
+}
+
+// Disk clamp modes: 0 miss, 1 keep whole disk, 2 footprint circle, 3 sub-rect covering the circle-pair lens
+int spread_clamp_disk(const vec3 P, const float tan_half_spread, inout vec3 pos, inout vec3 u, inout vec3 v,
+                      inout float area) {
+    const vec3 fwd = normalize(cross(u, v));
+    const float len_u = length(u), len_v = length(v);
+    const vec3 un = u * (1.0 / len_u), vn = v * (1.0 / len_v);
+    const float t = dot(fwd, P - pos);
+    const vec3 closest = P - t * fwd;
+    const float r = t * tan_half_spread;
+    if (r <= 0.0) {
+        return 0;
+    }
+    bool pick_spread = false;
+    if (len_u == len_v) {
+        const float rr = 0.5 * len_u;
+        const vec3 off = pos - closest;
+        const float dist = length(off);
+        if (dist >= rr + r) {
+            return 0;
+        }
+        pick_spread = (dist <= abs(rr - r)) && (r < rr);
+        if (dist > abs(rr - r)) {
+            const float lu = rr + r - dist;
+            // lens bounding-box transverse extent: chord through both circle centers' frame
+            const float lv = (abs(sqr(rr) - sqr(r)) >= sqr(dist))
+                ? 2.0 * min(rr, r)
+                : sqrt(max(sqr(2.0 * r) - sqr(dist + (sqr(r) - sqr(rr)) / dist), 0.0));
+            if (lu * lv < min(PI * rr * rr, PI * r * r)) {
+                const vec3 au = off * (1.0 / dist), av = cross(fwd, au);
+                pos = 0.5 * (pos + closest + au * (r - rr));
+                u = au * lu;
+                v = av * lv;
+                area = lu * lv;
+                return 3;
+            }
+            pick_spread = (PI * r * r < PI * rr * rr);
+        }
+    } else {
+        const float su = dot(un, closest - pos), sv = dot(vn, closest - pos);
+        const float min_u = max(su - r, -0.5 * len_u), max_u = min(su + r, 0.5 * len_u);
+        const float min_v = max(sv - r, -0.5 * len_v), max_v = min(sv + r, 0.5 * len_v);
+        if (min_u >= max_u || min_v >= max_v) {
+            return 0;
+        }
+        const float lu = max_u - min_u, lv = max_v - min_v;
+        if (lu * lv < min(0.25 * PI * len_u * len_v, PI * r * r)) {
+            pos = pos + un * (0.5 * (min_u + max_u)) + vn * (0.5 * (min_v + max_v));
+            u = un * lu;
+            v = vn * lv;
+            area = lu * lv;
+            return 3;
+        }
+        pick_spread = (PI * r * r < 0.25 * PI * len_u * len_v);
+    }
+    if (pick_spread) {
+        pos = pos + un * dot(un, closest - pos) + vn * dot(vn, closest - pos);
+        u = un * (2.0 * r);
+        v = vn * (2.0 * r);
+        area = PI * r * r;
+        return 2;
+    }
+    return 1;
+}
+
 float BRDF_PrincipledDiffuse(vec3 V, vec3 N, vec3 L, vec3 H, float roughness) {
     const float N_dot_L = dot(N, L);
     const float N_dot_V = dot(N, V);
@@ -689,38 +918,98 @@ float BRDF_PrincipledDiffuse(vec3 V, vec3 N, vec3 L, vec3 H, float roughness) {
 
 vec4 Evaluate_OrenDiffuse_BSDF(vec3 V, vec3 N, vec3 L, float roughness, vec3 base_color) {
     const float sigma = roughness;
-    const float div = 1.0 / (PI + ((3.0 * PI - 4.0) / 6.0) * sigma);
-
-    const float a = 1.0 * div;
-    const float b = sigma * div;
-
-    ////
+    const float a = 1.0 / (PI + sigma * (0.5 * PI - 2.0 / 3.0));
+    const float b = sigma * a;
 
     const float nl = max(dot(N, L), 0.0);
     const float nv = max(dot(N, V), 0.0);
-    float t = dot(L, V) - nl * nv;
 
+    if (b <= 0.0) {
+        vec4 ret;
+        ret.xyz = base_color * (nl / PI);
+        ret.w = nl / PI;
+        return ret;
+    }
+
+    // Energy-preserving (multi-scatter) Oren-Nayar (Fujii/Jimenez)
+    const float Eavg = a * PI + ((2.0 * PI - 5.6) / 3.0) * b;
+    const vec3 albedo = base_color;
+    const vec3 Ems = (1.0 / PI) * (albedo * albedo) * (Eavg / (1.0 - Eavg)) /
+                     (vec3(1.0) - albedo * (1.0 - Eavg));
+
+    const float Ev = a * PI + b * oren_nayar_G(nv);
+    const vec3 ms_term = Ems * (1.0 - Ev);
+
+    float t = dot(L, V) - nl * nv;
     if (t > 0.0) {
         t /= max(nl, nv) + FLT_MIN;
     }
-    const float is = nl * (a + b * t);
+    const float single_scatter = a + b * t;
 
-    vec3 diff_col = is * base_color;
+    const float E1 = a * PI + b * oren_nayar_G(nl);
+    const vec3 multi_scatter = ms_term * (1.0 - E1);
 
-    return vec4(diff_col, 0.5 / PI);
+    const vec3 diff_col = nl * (vec3(single_scatter) + multi_scatter);
+
+    vec4 ret;
+    ret.xyz = base_color * diff_col;
+    ret.w = nl / PI;
+    return ret;
 }
 
 vec4 Sample_OrenDiffuse_BSDF(vec3 T, vec3 B, vec3 N, vec3 I, float roughness,
                              vec3 base_color, vec2 rand, out vec3 out_V) {
-    const float phi = 2 * PI * rand.y;
-    const vec2 sincos_phi = portable_sincos(phi);
-    const float cos_phi = sincos_phi[1], sin_phi = sincos_phi[0];
-
-    const float dir = sqrt(1.0 - rand.x * rand.x);
-    vec3 V = vec3(dir * cos_phi, dir * sin_phi, rand.x); // in tangent-space
+    vec2 dir;
+    const float r = concentric_disk(rand, dir);
+    const float z = sqrt(max(1.0 - r * r, 0.0));
+    vec3 V = vec3(r * dir.x, r * dir.y, z); // in tangent-space
 
     out_V = world_from_tangent(T, B, N, V);
     return Evaluate_OrenDiffuse_BSDF(-I, N, out_V, roughness, base_color);
+}
+
+vec4 Evaluate_PrincipledSheen_BSDF(vec3 V, vec3 N, vec3 L, float sheen_roughness) {
+    vec3 T, B;
+    sheen_local_frame(N, V, T, B);
+
+    const float cosNI = max(dot(N, V), 0.0);
+    const vec4 ab = sheen_ltc_lookup(cosNI, sheen_roughness);
+    if (abs(ab.x) < 1e-5 || ab.z < 1e-5) {
+        return vec4(0.0);
+    }
+
+    const vec3 local_L = tangent_from_world(T, B, N, L);
+
+    const float lenSqr = sqr(ab.x * local_L.x + ab.y * local_L.z) + sqr(ab.x * local_L.y) + sqr(local_L.z);
+    const float val = (1.0 / PI) * max(local_L.z, 0.0) * sqr(ab.x / lenSqr);
+
+    return vec4(val * ab.z, val * ab.z, val * ab.z, val);
+}
+
+vec4 Sample_PrincipledSheen_BSDF(vec3 T, vec3 B, vec3 N, vec3 I, float sheen_roughness, vec2 rand,
+                                 out vec3 out_V) {
+    const vec3 V = -I;
+    vec3 lT, lB;
+    sheen_local_frame(N, V, lT, lB);
+
+    const float cosNI = max(dot(N, V), 0.0);
+    const vec4 ab = sheen_ltc_lookup(cosNI, sheen_roughness);
+    if (abs(ab.x) < 1e-5 || ab.z < 1e-5) {
+        out_V = vec3(0.0);
+        return vec4(0.0);
+    }
+
+    vec2 dir;
+    const float r = concentric_disk(rand, dir);
+    const float diskZ = sqrt(max(1.0 - r * r, 0.0));
+
+    const vec3 local_L = normalize(vec3(r * dir.x - diskZ * ab.y, r * dir.y, diskZ * ab.x));
+    out_V = world_from_tangent(lT, lB, N, local_L);
+
+    const float lenSqr = sqr(ab.x * local_L.x + ab.y * local_L.z) + sqr(ab.x * local_L.y) + sqr(local_L.z);
+    const float val = (1.0 / PI) * local_L.z * sqr(ab.x / lenSqr);
+
+    return vec4(val * ab.z, val * ab.z, val * ab.z, val);
 }
 
 vec4 Evaluate_PrincipledDiffuse_BSDF(vec3 V, vec3 N, vec3 L, float roughness, vec3 base_color, vec3 sheen_color, bool uniform_sampling) {
@@ -749,18 +1038,16 @@ vec4 Evaluate_PrincipledDiffuse_BSDF(vec3 V, vec3 N, vec3 L, float roughness, ve
 vec4 Sample_PrincipledDiffuse_BSDF(vec3 T, vec3 B, vec3 N, vec3 I, float roughness, vec3 base_color,
                                    vec3 sheen_color, bool uniform_sampling, const vec2 rand,
                                    out vec3 out_V) {
-    const float phi = 2 * PI * rand.y;
-    const vec2 sincos_phi = portable_sincos(phi);
-    const float cos_phi = sincos_phi[1], sin_phi = sincos_phi[0];
+    vec2 dir;
+    const float r = concentric_disk(rand, dir);
+    const float q = r * r;
 
     vec3 V;
     if (uniform_sampling) {
-        const float dir = sqrt(1.0 - rand.x * rand.x);
-        V = vec3(dir * cos_phi, dir * sin_phi, rand.x); // in tangent-space
+        const float radius = sqrt(max(1.0 - q * q, 0.0));
+        V = vec3(dir.x * radius, dir.y * radius, q); // in tangent-space
     } else {
-        const float dir = sqrt(rand.x);
-        const float k = sqrt(1.0 - rand.x);
-        V = vec3(dir * cos_phi, dir * sin_phi, k); // in tangent-space
+        V = vec3(r * dir.x, r * dir.y, sqrt(max(1.0 - q, 0.0))); // in tangent-space
     }
 
     out_V = world_from_tangent(T, B, N, V);
@@ -769,17 +1056,34 @@ vec4 Sample_PrincipledDiffuse_BSDF(vec3 T, vec3 B, vec3 N, vec3 I, float roughne
 
 vec4 Evaluate_GGXSpecular_BSDF(const vec3 view_dir_ts, const vec3 sampled_normal_ts,
                                const vec3 reflected_dir_ts, const vec2 alpha, const float spec_ior,
-                               const float spec_F0, const vec3 spec_col, const vec3 spec_col_90) {
+                               const float spec_F0, const vec3 spec_col, const vec3 spec_col_90,
+                               const float metallic, const vec3 metallic_f0, const vec3 metallic_f82_b,
+                               const bool preserve_energy) {
     const float D = D_GGX(sampled_normal_ts, alpha);
-    const float G = G1(view_dir_ts, alpha) * G1(reflected_dir_ts, alpha);
+    const vec2 alpha2 = alpha * alpha;
+    const float G = 1.0 / (1.0 + G1_lambda(view_dir_ts, alpha2) + G1_lambda(reflected_dir_ts, alpha2));
 
-    const float FH =
-        (fresnel_dielectric_cos(dot(view_dir_ts, sampled_normal_ts), spec_ior) - spec_F0) / (1.0 - spec_F0);
-    vec3 F = mix(spec_col, spec_col_90, FH);
+    const float cos_theta_i = dot(view_dir_ts, sampled_normal_ts);
+    const float FH = (fresnel_dielectric_cos(cos_theta_i, spec_ior) - spec_F0) / (1.0 - spec_F0);
+    const vec3 dielectric_F = mix(spec_col, spec_col_90, FH);
+    vec3 F = dielectric_F;
+    if (metallic > 0.0) {
+        F = mix(dielectric_F, fresnel_f82(cos_theta_i, metallic_f0, metallic_f82_b), metallic);
+    }
 
     const float denom = 4.0 * abs(view_dir_ts[2] * reflected_dir_ts[2]);
     F *= (denom != 0.0) ? (D * G / denom) : 0.0;
     F *= max(reflected_dir_ts[2], 0.0);
+
+    if (preserve_energy) {
+        const float rough = sqrt(sqrt(alpha.x * alpha.y));
+        const float E = ggx_E_lookup(max(view_dir_ts[2], 0.0), rough);
+        const float Eavg = ggx_Eavg_lookup(rough);
+        const float missing = (1.0 - E) / E;
+        const vec3 Fss = clamp(mix(spec_col, metallic_f0, metallic), vec3(0.0), vec3(0.999));
+        const vec3 Fms = Fss * Eavg / (vec3(1.0) - Fss * (1.0 - Eavg));
+        F *= vec3(1.0) + Fms * missing;
+    }
 
     const float pdf = GGX_VNDF_Reflection_Bounded_PDF(D, view_dir_ts, alpha);
     return vec4(F, pdf);
@@ -787,11 +1091,16 @@ vec4 Evaluate_GGXSpecular_BSDF(const vec3 view_dir_ts, const vec3 sampled_normal
 
 vec4 Sample_GGXSpecular_BSDF(vec3 T, vec3 B, vec3 N, vec3 I, const vec2 alpha, const float spec_ior,
                              const float spec_F0, const vec3 spec_col, const vec3 spec_col_90,
-                             const vec2 rand, out vec3 out_V) {
+                             const float metallic, const vec3 metallic_f0, const vec3 metallic_f82_b,
+                             const bool preserve_energy, const vec2 rand, out vec3 out_V) {
     [[dont_flatten]] if (alpha.x * alpha.y < 1e-7) {
         const vec3 V = reflect(I, N);
-        const float FH = (fresnel_dielectric_cos(dot(V, N), spec_ior) - spec_F0) / (1.0 - spec_F0);
+        const float cos_theta_i = dot(V, N);
+        const float FH = (fresnel_dielectric_cos(cos_theta_i, spec_ior) - spec_F0) / (1.0 - spec_F0);
         vec3 F = mix(spec_col, spec_col_90, FH);
+        if (metallic > 0.0) {
+            F = mix(F, fresnel_f82(cos_theta_i, metallic_f0, metallic_f82_b), metallic);
+        }
         out_V = V;
         return vec4(F[0] * 1e6f, F[1] * 1e6f, F[2] * 1e6f, 1e6f);
     }
@@ -799,83 +1108,161 @@ vec4 Sample_GGXSpecular_BSDF(vec3 T, vec3 B, vec3 N, vec3 I, const vec2 alpha, c
     const vec3 view_dir_ts = normalize(tangent_from_world(T, B, N, -I));
     const vec3 sampled_normal_ts = SampleGGX_VNDF_Bounded(view_dir_ts, alpha, rand);
 
-    const float dot_N_V = -dot(sampled_normal_ts, view_dir_ts);
     const vec3 reflected_dir_ts = normalize(reflect(-view_dir_ts, sampled_normal_ts));
 
     out_V = world_from_tangent(T, B, N, reflected_dir_ts);
     return Evaluate_GGXSpecular_BSDF(view_dir_ts, sampled_normal_ts, reflected_dir_ts, alpha, spec_ior,
-                                     spec_F0, spec_col, spec_col_90);
+                                     spec_F0, spec_col, spec_col_90, metallic, metallic_f0, metallic_f82_b,
+                                     preserve_energy);
+}
+
+vec4 Evaluate_GGXRefractionSpecular_BSDF(const vec3 view_dir_ts, const vec3 sampled_normal_ts,
+                                         const vec3 reflected_dir_ts, const vec2 alpha,
+                                         const float spec_ior, const float spec_F0, const vec3 spec_col,
+                                         const vec3 spec_col_90, const bool preserve_energy) {
+    const float D = D_GGX(sampled_normal_ts, alpha);
+    const vec2 alpha2 = alpha * alpha;
+    const float G = 1.0 / (1.0 + G1_lambda(view_dir_ts, alpha2) + G1_lambda(reflected_dir_ts, alpha2));
+
+    const float cos_theta_i = dot(view_dir_ts, sampled_normal_ts);
+    const float FH = (fresnel_dielectric_cos(cos_theta_i, spec_ior) - spec_F0) / (1.0 - spec_F0);
+    vec3 F = mix(spec_col, spec_col_90, FH);
+    F *= fresnel_dielectric_cos(cos_theta_i, spec_ior);
+
+    const float denom = 4.0 * abs(view_dir_ts[2] * reflected_dir_ts[2]);
+    F *= (denom != 0.0) ? (D * G / denom) : 0.0;
+    F *= max(reflected_dir_ts[2], 0.0);
+
+    if (preserve_energy) {
+        const float rough = sqrt(sqrt(alpha.x * alpha.y));
+        const float E = ggx_E_glass_lookup(max(view_dir_ts[2], 0.0), rough, spec_ior);
+        const float Eavg = ggx_Eavg_glass_lookup(rough, spec_ior);
+        const float missing = (1.0 - E) / E;
+        const vec3 Fss = clamp(spec_col, vec3(0.0), vec3(0.999));
+        const vec3 Fms = Fss * Eavg / (vec3(1.0) - Fss * (1.0 - Eavg));
+        F *= vec3(1.0) + Fms * missing;
+    }
+
+    float pdf = (D * max(cos_theta_i, 0.0)) /
+                (abs(view_dir_ts[2]) * (1.0 + G1_lambda(view_dir_ts, alpha2)));
+    const float div = 4.0 * cos_theta_i;
+    if (div != 0.0) {
+        pdf /= div;
+    }
+    return vec4(F, pdf);
+}
+
+vec4 Sample_GGXRefractionSpecular_BSDF(vec3 T, vec3 B, vec3 N, vec3 I, const vec2 alpha,
+                                       const float spec_ior, const float spec_F0, const vec3 spec_col,
+                                       const vec3 spec_col_90, const bool preserve_energy,
+                                       const vec2 rand, out vec3 out_V) {
+    [[dont_flatten]] if (alpha.x * alpha.y < 1e-7) {
+        const vec3 V = reflect(I, N);
+        const float cos_theta_i = dot(V, N);
+        const float FH = (fresnel_dielectric_cos(cos_theta_i, spec_ior) - spec_F0) / (1.0 - spec_F0);
+        vec3 F = mix(spec_col, spec_col_90, FH);
+        F *= fresnel_dielectric_cos(cos_theta_i, spec_ior);
+        out_V = V;
+        return vec4(F[0] * 1e6f, F[1] * 1e6f, F[2] * 1e6f, 1e6f);
+    }
+
+    const vec3 view_dir_ts = normalize(tangent_from_world(T, B, N, -I));
+    const vec3 sampled_normal_ts = SampleGGX_VNDF(view_dir_ts, alpha, rand);
+
+    const vec3 reflected_dir_ts = normalize(reflect(-view_dir_ts, sampled_normal_ts));
+
+    out_V = world_from_tangent(T, B, N, reflected_dir_ts);
+    return Evaluate_GGXRefractionSpecular_BSDF(view_dir_ts, sampled_normal_ts, reflected_dir_ts, alpha,
+                                               spec_ior, spec_F0, spec_col, spec_col_90, preserve_energy);
 }
 
 vec4 Evaluate_PrincipledClearcoat_BSDF(vec3 view_dir_ts, vec3 sampled_normal_ts, vec3 reflected_dir_ts,
-                                       float clearcoat_roughness2, float clearcoat_ior, float clearcoat_F0) {
-    const float D = D_GTR1(sampled_normal_ts[2], clearcoat_roughness2);
-    // Always assume roughness of 0.25 for clearcoat
-    const vec2 clearcoat_alpha = vec2(0.25 * 0.25, 0.25 * 0.25);
+                                       float coat_roughness2, float coat_ior, float coat_F0) {
+    const float D = D_GGX(sampled_normal_ts, vec2(coat_roughness2));
+    const float alpha2 = sqr(coat_roughness2);
+    const float G = 1.0 / (1.0 + G1_lambda(view_dir_ts, vec2(alpha2)) + G1_lambda(reflected_dir_ts, vec2(alpha2)));
 
-    const float G = G1(view_dir_ts, clearcoat_alpha) * G1(reflected_dir_ts, clearcoat_alpha);
-
-    const float FH = (fresnel_dielectric_cos(dot(reflected_dir_ts, sampled_normal_ts), clearcoat_ior) - clearcoat_F0) /
-                     (1.0 - clearcoat_F0);
-    float F = mix(0.04, 1.0, FH);
+    const float FH = (fresnel_dielectric_cos(dot(reflected_dir_ts, sampled_normal_ts), coat_ior) - coat_F0) /
+                     (1.0 - coat_F0);
+    float F = mix(coat_F0, 1.0, FH);
 
     const float denom = 4.0 * abs(view_dir_ts[2]) * abs(reflected_dir_ts[2]);
     F *= (denom != 0.0) ? D * G / denom : 0.0;
-    F *= saturate(reflected_dir_ts[2]);
+    F *= max(reflected_dir_ts[2], 0.0);
 
-    const float pdf = GGX_VNDF_Reflection_Bounded_PDF(D, view_dir_ts, clearcoat_alpha);
+    const float pdf = GGX_VNDF_Reflection_Bounded_PDF(D, view_dir_ts, vec2(coat_roughness2));
     return vec4(F, F, F, pdf);
 }
 
-vec4 Sample_PrincipledClearcoat_BSDF(vec3 T, vec3 B, vec3 N, vec3 I, float clearcoat_roughness2,
-                                     float clearcoat_ior, float clearcoat_F0, const vec2 rand,
+vec4 Sample_PrincipledClearcoat_BSDF(vec3 T, vec3 B, vec3 N, vec3 I, float coat_roughness2,
+                                     float coat_ior, float coat_F0, const vec2 rand,
                                      out vec3 out_V) {
-    [[dont_flatten]] if (sqr(clearcoat_roughness2) < 1e-7) {
+    [[dont_flatten]] if (sqr(coat_roughness2) < 1e-7) {
         const vec3 V = reflect(I, N);
 
-        const float FH = (fresnel_dielectric_cos(dot(V, N), clearcoat_ior) - clearcoat_F0) / (1.0 - clearcoat_F0);
-        const float F = mix(0.04, 1.0, FH);
+        const float FH = (fresnel_dielectric_cos(dot(V, N), coat_ior) - coat_F0) / (1.0 - coat_F0);
+        const float F = mix(coat_F0, 1.0, FH);
 
         out_V = V;
         return vec4(F * 1e6f, F * 1e6f, F * 1e6f, 1e6f);
     }
 
     const vec3 view_dir_ts = normalize(tangent_from_world(T, B, N, -I));
-    // NOTE: GTR1 distribution is not used for sampling because Cycles does it this way (???!)
-    const vec3 sampled_normal_ts = SampleGGX_VNDF_Bounded(view_dir_ts, vec2(clearcoat_roughness2), rand);
+    const vec3 sampled_normal_ts = SampleGGX_VNDF_Bounded(view_dir_ts, vec2(coat_roughness2), rand);
 
-    const float dot_N_V = -dot(sampled_normal_ts, view_dir_ts);
     const vec3 reflected_dir_ts = normalize(reflect(-view_dir_ts, sampled_normal_ts));
 
     out_V = world_from_tangent(T, B, N, reflected_dir_ts);
 
-    return Evaluate_PrincipledClearcoat_BSDF(view_dir_ts, sampled_normal_ts, reflected_dir_ts, clearcoat_roughness2,
-                                             clearcoat_ior, clearcoat_F0);
+    return Evaluate_PrincipledClearcoat_BSDF(view_dir_ts, sampled_normal_ts, reflected_dir_ts, coat_roughness2,
+                                             coat_ior, coat_F0);
 }
 
 vec4 Evaluate_GGXRefraction_BSDF(const vec3 view_dir_ts, const vec3 sampled_normal_ts,
                                  const vec3 refr_dir_ts, const vec2 alpha, const float eta,
-                                 const vec3 refr_col) {
-    if (refr_dir_ts[2] >= 0.0 || view_dir_ts[2] <= 0.0) {
+                                 const vec3 refr_col, const bool fresnel, const bool preserve_energy) {
+    const float Vz = view_dir_ts[2], Lz = refr_dir_ts[2];
+    if (Lz >= 0.0 || Vz <= 0.0 || alpha.x * alpha.y < 1e-7) {
+        return vec4(0.0);
+    }
+
+    const float VoH = dot(view_dir_ts, sampled_normal_ts);
+    const float LoH = dot(refr_dir_ts, sampled_normal_ts);
+    if (VoH <= 0.0 || LoH >= 0.0) {
         return vec4(0.0);
     }
 
     const float D = D_GGX(sampled_normal_ts, alpha);
-    const float G1o = G1(refr_dir_ts, alpha), G1i = G1(view_dir_ts, alpha);
+    const vec2 alpha2 = alpha * alpha;
+    const float G1o_lambda = G1_lambda(refr_dir_ts, alpha2), G1i_lambda = G1_lambda(view_dir_ts, alpha2);
 
-    const float denom = dot(refr_dir_ts, sampled_normal_ts) + dot(view_dir_ts, sampled_normal_ts) * eta;
-    const float jacobian = saturate(-dot(refr_dir_ts, sampled_normal_ts)) / max(denom * denom, FLT_EPS);
+    const float denom = LoH + eta * VoH;
+    const float jacobian = -LoH / sqr(denom);
 
-    const float F = D * G1i * G1o * saturate(dot(view_dir_ts, sampled_normal_ts)) * jacobian /
-              (/*-refr_dir_ts[2] */ view_dir_ts[2]);
+    const float F = fresnel ? fresnel_dielectric_cos(VoH, 1.0 / eta) : 0.0;
 
-    const float pdf = D * G1o * saturate(dot(view_dir_ts, sampled_normal_ts)) * jacobian / view_dir_ts[2];
+    const float common_term = D * VoH * jacobian;
+    const float bsdf = (1.0 - F) * common_term / (Vz * (1.0 + G1o_lambda + G1i_lambda));
+    const float pdf = common_term / (Vz * (1.0 + G1i_lambda));
 
-    return vec4(F * refr_col, pdf);
+    vec3 ret = bsdf * refr_col;
+    if (preserve_energy) {
+        const float rough = sqrt(sqrt(alpha.x * alpha.y));
+        const float ior = 1.0 / eta;
+        const float E = ggx_E_glass_lookup(max(Vz, 0.0), rough, ior);
+        const float Eavg = ggx_Eavg_glass_lookup(rough, ior);
+        const float missing = (1.0 - E) / E;
+        const vec3 Fss = clamp(refr_col, vec3(0.0), vec3(0.999));
+        const vec3 Fms = Fss * Eavg / (vec3(1.0) - Fss * (1.0 - Eavg));
+        ret *= vec3(1.0) + Fms * missing;
+    }
+
+    return vec4(ret, pdf);
 }
 
 vec4 Sample_GGXRefraction_BSDF(const vec3 T, const vec3 B, const vec3 N, const vec3 I, const vec2 alpha,
-                               const float eta, const vec3 refr_col, const vec2 rand, out vec4 out_V) {
+                               const float eta, const vec3 refr_col, const bool fresnel,
+                               const bool preserve_energy, const vec2 rand, out vec4 out_V) {
     [[dont_flatten]] if (alpha.x * alpha.y < 1e-7) {
         const float cosi = -dot(I, N);
         const float cost2 = 1.0 - eta * eta * (1.0 - cosi * cosi);
@@ -884,9 +1271,11 @@ vec4 Sample_GGXRefraction_BSDF(const vec3 T, const vec3 B, const vec3 N, const v
         }
         const float m = eta * cosi - sqrt(cost2);
         const vec3 V = normalize(eta * I + m * N);
+        const float F = fresnel ? fresnel_dielectric_cos(cosi, 1.0 / eta) : 0.0;
 
         out_V = vec4(V[0], V[1], V[2], m);
-        return vec4(refr_col[0] * 1e6f, refr_col[1] * 1e6f, refr_col[2] * 1e6f, 1e6f);
+        return vec4(refr_col[0] * (1.0 - F) * 1e6f, refr_col[1] * (1.0 - F) * 1e6f,
+                    refr_col[2] * (1.0 - F) * 1e6f, 1e6f);
     }
 
     const vec3 view_dir_ts = normalize(tangent_from_world(T, B, N, -I));
@@ -900,8 +1289,8 @@ vec4 Sample_GGXRefraction_BSDF(const vec3 T, const vec3 B, const vec3 N, const v
     const float m = eta * cosi - sqrt(cost2);
     const vec3 refr_dir_ts = normalize(-eta * view_dir_ts + m * sampled_normal_ts);
 
-    const vec4 F =
-        Evaluate_GGXRefraction_BSDF(view_dir_ts, sampled_normal_ts, refr_dir_ts, alpha, eta, refr_col);
+    const vec4 F = Evaluate_GGXRefraction_BSDF(view_dir_ts, sampled_normal_ts, refr_dir_ts, alpha, eta,
+                                               refr_col, fresnel, preserve_energy);
 
     const vec3 V = world_from_tangent(T, B, N, refr_dir_ts);
     out_V = vec4(V[0], V[1], V[2], m);
@@ -962,7 +1351,7 @@ float sphere_intersection(const vec3 center, const float radius, const vec3 ro, 
     return (-b - sqrt(max(discriminant, 0.0f))) / (2 * a);
 }
 
-void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_light, const vec2 rand_light_uv,
+void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, vec3 N_pick, const float rand_pick_light, const vec2 rand_light_uv,
                        const vec2 rand_tex_uv, inout light_sample_t ls) {
     float u1 = rand_pick_light;
 
@@ -973,7 +1362,7 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
         const light_cwbvh_node_t n = g_light_cwnodes[cur];
 
         float importance[8];
-        const float total_importance = calc_lnode_importance(n, P, importance);
+        const float total_importance = calc_lnode_importance(n, P, N_pick, importance);
         [[dont_flatten]] if (total_importance == 0.0) {
             // failed to find lightsource for sampling
             return;
@@ -1004,7 +1393,14 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
         }
 
         u1 = fract((u1 - importance_cdf[next]) / importance[next]);
-        cur = n.child[next];
+        // Implicit child addressing + meta4 leaf payloads (CWBVH layout): the 0x40 meta bit marks
+        // a leaf child resolved through the parent's contiguous light_leaf_prims block
+        const uint meta = cwbvh_meta(n, uint(next));
+        if ((meta & 0x40u) != 0u) {
+            cur = g_light_leaf_prims[n.prim_base + (meta & 0x3fu)];
+        } else {
+            cur = cwbvh_internal_child(n, uint(next));
+        }
         factor *= importance[next];
     }
     const uint light_index = (cur & PRIM_INDEX_BITS);
@@ -1097,16 +1493,27 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
         const vec3 light_u = l.RECT_U, light_v = l.RECT_V;
         const vec3 light_forward = normalize(cross(light_u, light_v));
 
+        vec3 cpos = light_pos, cu = light_u, cv = light_v;
+        float carea = l.RECT_AREA;
+        bool in_cone = true;
+        if (l.RECT_SPREAD_NORMALIZATION > 0.0) {
+            in_cone = spread_clamp_rect(P, l.RECT_TAN_HALF_SPREAD, cpos, cu, cv, carea);
+        }
+
         vec3 lp;
         float pdf = 0.0;
 
+        if (in_cone) {
 #if USE_SPHERICAL_AREA_LIGHT_SAMPLING
-        pdf = SampleSphericalRectangle(P, light_pos, light_u, light_v, rand_light_uv, lp);
-        if (pdf <= 0.0)
+            pdf = SampleSphericalRectangle(P, cpos, cu, cv, rand_light_uv, lp);
+            if (pdf <= 0.0)
 #endif
-        {
-            const float r1 = rand_light_uv.x - 0.5, r2 = rand_light_uv.y - 0.5;
-            lp = light_pos + light_u * r1 + light_v * r2;
+            {
+                const float r1 = rand_light_uv.x - 0.5, r2 = rand_light_uv.y - 0.5;
+                lp = cpos + cu * r1 + cv * r2;
+            }
+        } else {
+            lp = cpos;
         }
 
         float ls_dist;
@@ -1114,10 +1521,10 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
         ls.ray_flags = LIGHT_RAY_VISIBILITY(l);
 
         const float cos_theta = dot(-ls.L, light_forward);
-        if (cos_theta > 0.0) {
+        if (in_cone && cos_theta > 0.0) {
             ls.lp = offset_ray(lp, light_forward);
-            ls.pdf = (pdf > 0.0) ? pdf : (ls_dist * ls_dist) / (l.RECT_AREA * cos_theta);
-            ls.area = l.RECT_AREA;
+            ls.pdf = (pdf > 0.0) ? pdf : (ls_dist * ls_dist) / (carea * cos_theta);
+            ls.area = carea;
             if (!LIGHT_VISIBLE(l)) {
                 ls.area = 0.0;
             }
@@ -1143,24 +1550,40 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
         const vec3 light_u = l.DISK_U;
         const vec3 light_v = l.DISK_V;
 
-        vec2 offset = 2.0 * rand_light_uv - vec2(1.0);
-        if (offset[0] != 0.0 && offset[1] != 0.0) {
-            float theta, r;
-            if (abs(offset[0]) > abs(offset[1])) {
-                r = offset[0];
-                theta = 0.25 * PI * (offset[1] / offset[0]);
-            } else {
-                r = offset[1];
-                theta = 0.5 * PI - 0.25 * PI * (offset[0] / offset[1]);
-            }
-
-            const vec2 sincos_theta = portable_sincos(theta);
-
-            offset[0] = 0.5 * r * sincos_theta[1];
-            offset[1] = 0.5 * r * sincos_theta[0];
+        vec3 cpos = light_pos, cu = light_u, cv = light_v;
+        float carea = l.DISK_AREA;
+        int mode = 1;
+        if (l.DISK_SPREAD_NORMALIZATION > 0.0) {
+            mode = spread_clamp_disk(P, l.DISK_TAN_HALF_SPREAD, cpos, cu, cv, carea);
         }
 
-        const vec3 lp = light_pos + light_u * offset[0] + light_v * offset[1];
+        vec3 lp;
+        if (mode == 3) {
+            lp = cpos + cu * (rand_light_uv.x - 0.5) + cv * (rand_light_uv.y - 0.5);
+        } else {
+            vec2 offset = 2.0 * rand_light_uv - vec2(1.0);
+            if (offset[0] != 0.0 || offset[1] != 0.0) {
+                float theta, r;
+                if (abs(offset[0]) > abs(offset[1])) {
+                    r = offset[0];
+                    theta = 0.25 * PI * (offset[1] / offset[0]);
+                } else {
+                    r = offset[1];
+                    theta = 0.5 * PI - 0.25 * PI * (offset[0] / offset[1]);
+                }
+
+                const vec2 sincos_theta = portable_sincos(theta);
+
+                offset[0] = 0.5 * r * sincos_theta[1];
+                offset[1] = 0.5 * r * sincos_theta[0];
+            }
+
+            lp = cpos + cu * offset[0] + cv * offset[1];
+        }
+        if (mode == 0) {
+            lp = cpos;
+        }
+
         const vec3 light_forward = normalize(cross(light_u, light_v));
 
         ls.lp = offset_ray(lp, light_forward);
@@ -1170,11 +1593,14 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
         ls.ray_flags = LIGHT_RAY_VISIBILITY(l);
 
         const float cos_theta = dot(-ls.L, light_forward);
-        [[flatten]] if (cos_theta > 0.0) {
-            ls.pdf = (ls_dist * ls_dist) / (ls.area * cos_theta);
+        [[flatten]] if (mode != 0 && cos_theta > 0.0) {
+            ls.pdf = (ls_dist * ls_dist) / (carea * cos_theta);
         }
 
         if (!LIGHT_VISIBLE(l)) {
+            ls.area = 0.0;
+        }
+        if (mode == 0) {
             ls.area = 0.0;
         }
 
@@ -1193,6 +1619,18 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
         }
         if (l.DISK_SPREAD_NORMALIZATION > 0.0) {
             ls.col *= spread_attenuation(ls.L, light_forward, l.DISK_TAN_HALF_SPREAD, l.DISK_SPREAD_NORMALIZATION);
+            if (mode != 0) {
+                // sub-rect / circle domains can stick out of the emitter: those points radiate nothing
+                const float len_u = length(light_u), len_v = length(light_v);
+                const vec3 un = light_u * (1.0 / len_u), vn = light_v * (1.0 / len_v);
+                const vec3 inplane = lp - light_pos;
+                const float su = dot(un, inplane), sv = dot(vn, inplane);
+                const float eps_u = (0.5 + 1e-7) * len_u + 1e-6, eps_v = (0.5 + 1e-7) * len_v + 1e-6;
+                if (sqr(su / eps_u) + sqr(sv / eps_v) > 1.0) {
+                    ls.pdf = 0.0;
+                    ls.area = 0.0;
+                }
+            }
         }
     } else [[dont_flatten]] if (l_type == LIGHT_TYPE_LINE) {
         const vec3 light_pos = l.LINE_POS;
@@ -1207,7 +1645,7 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
 
         const float phi = PI * r1;
         const vec2 sincos_phi = portable_sincos(phi);
-        const vec3 normal = sincos_phi[1] * light_u + sincos_phi[0] * light_v;
+        const vec3 normal = sincos_phi[1] * light_u - sincos_phi[0] * light_v;
 
         const vec3 lp = light_pos + normal * l.LINE_RADIUS + (r2 - 0.5) * light_dir * l.LINE_HEIGHT;
 
@@ -1215,11 +1653,11 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
         float ls_dist;
         ls.L = normalize_len(lp - P, ls_dist);
 
-        ls.area = l.LINE_AREA;
+        ls.area = 0.5 * l.LINE_AREA;
         ls.ray_flags = LIGHT_RAY_VISIBILITY(l);
 
-        const float cos_theta = 1.0 - abs(dot(ls.L, light_dir));
-        [[flatten]] if (cos_theta != 0.0) {
+        const float cos_theta = -dot(ls.L, normal);
+        [[flatten]] if (cos_theta > 0.0) {
             ls.pdf = (ls_dist * ls_dist) / (ls.area * cos_theta);
         }
 
@@ -1289,7 +1727,7 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
             ls.pdf = pdf;
             const uint tex_index = floatBitsToUint(l.TRI_TEX_INDEX);
             if (tex_index != 0xffffffff) {
-                ls.col *= SampleBilinear(tex_index, luvs, 0 /* lod */, rand_tex_uv, true /* YCoCg */, true /* SRGB */).xyz;
+                ls.col *= SampleBilinear_NonUniform(tex_index, luvs, 0 /* lod */, rand_tex_uv, true /* YCoCg */, true /* SRGB */).xyz;
             }
         }
     } else [[dont_flatten]] if (l_type == LIGHT_TYPE_ENV) {
@@ -1301,12 +1739,11 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
             dir_and_pdf = Sample_EnvQTree(g_params.env_rotation, g_env_qtree, g_params.env_qtree_levels, u1, rx, ry);
         } else {
             // Sample environment as hemishpere
-            const float phi = 2 * PI * ry;
-            const vec2 sincos_phi = portable_sincos(phi);
-            const float cos_phi = sincos_phi[1], sin_phi = sincos_phi[0];
-
-            const float dir = sqrt(1.0 - rx * rx);
-            vec3 V = vec3(dir * cos_phi, dir * sin_phi, rx); // in tangent-space
+            vec2 dir;
+            const float r = concentric_disk(vec2(rx, ry), dir);
+            const float q = r * r;
+            const float radius = sqrt(max(1.0 - q * q, 0.0));
+            vec3 V = vec3(dir.x * radius, dir.y * radius, q); // in tangent-space
 
             dir_and_pdf.xyz = world_from_tangent(T, B, N, V);
             dir_and_pdf.w = 0.5 / PI;
@@ -1338,28 +1775,49 @@ void SampleLightSource(vec3 P, vec3 T, vec3 B, vec3 N, const float rand_pick_lig
     ls.pdf /= factor;
 }
 
-shared uint g_stack[LOCAL_GROUP_SIZE_X * LOCAL_GROUP_SIZE_Y][MAX_LTREE_STACK_SIZE];
-shared float g_stack_factors[LOCAL_GROUP_SIZE_X * LOCAL_GROUP_SIZE_Y][MAX_LTREE_STACK_SIZE];
+const uint SM_STACK_SIZE = 12;
+shared uint g_stack[LOCAL_GROUP_SIZE_X * LOCAL_GROUP_SIZE_Y][SM_STACK_SIZE];
+uint g_stack_spill[MAX_STACK_SIZE - SM_STACK_SIZE];
+shared float g_stack_factors[LOCAL_GROUP_SIZE_X * LOCAL_GROUP_SIZE_Y][SM_STACK_SIZE];
+float g_stack_factors_spill[MAX_STACK_SIZE - SM_STACK_SIZE];
 
-float EvalTriLightFactor(const vec3 P, const vec3 ro, uint tri_index) {
+float EvalTriLightFactor(const vec3 P, uint tri_index) {
     uint stack_size = 0;
-    g_stack_factors[gl_LocalInvocationIndex][stack_size] = 1.0;
-    g_stack[gl_LocalInvocationIndex][stack_size++] = 0;
+    STACK_PUSH2(0, 1.0);
 
     while (stack_size != 0) {
-        const uint cur = g_stack[gl_LocalInvocationIndex][--stack_size];
-        const float cur_factor = g_stack_factors[gl_LocalInvocationIndex][stack_size];
+        uint cur = 0;
+        float cur_factor = 0.0;
+        STACK_POP2(cur, cur_factor);
 
         if ((cur & LEAF_NODE_BIT) == 0) {
             const light_cwbvh_node_t n = g_light_cwnodes[cur];
 
             float importance[8];
-            const float total_importance = calc_lnode_importance(n, ro, P, importance);
+            // geometry at surf.P (the pick CDF point); unweighted basis - tri-light emission is two-sided,
+            // grazing weights here would inflate BSDF-hit MIS weights
+            const float total_importance = calc_lnode_importance_contained(n, P, P, importance);
 
-            for (int j = 0; j < 8; ++j) {
+            // Drain the candidate mask with findLSB() so only the non-zero-importance children are
+            // visited (slot order preserved).
+            uint cand_mask = 0u;
+            for (uint j = 0; j < 8; ++j) {
                 if (importance[j] > 0.0) {
-                    g_stack_factors[gl_LocalInvocationIndex][stack_size] = cur_factor * importance[j] / total_importance;
-                    g_stack[gl_LocalInvocationIndex][stack_size++] = n.child[j];
+                    cand_mask |= 1u << j;
+                }
+            }
+
+            while (cand_mask != 0u) {
+                const uint j = uint(findLSB(cand_mask)); // findLSB() returns a signed int - cast it
+                cand_mask &= cand_mask - 1u;             // clears the lowest set bit in one op
+
+                const float child_factor = cur_factor * importance[j] / total_importance;
+                const uint meta = cwbvh_meta(n, j);
+                if ((meta & 0x80u) != 0u) {
+                    STACK_PUSH2(cwbvh_internal_child(n, j), child_factor);
+                } else {
+                    // leaf light: meta4 rank -> the parent's contiguous payload block
+                    STACK_PUSH2(g_light_leaf_prims[n.prim_base + (meta & 0x3fu)], child_factor);
                 }
             }
         } else {
@@ -1406,7 +1864,7 @@ vec3 Evaluate_EnvColor(const ray_data_t ray, const float pdf_factor, const vec2 
             const float mis_weight = power_heuristic(bsdf_pdf, light_pdf);
             env_col *= mis_weight;
         } else {
-            const float light_pdf = 0.5 / (PI * float(g_params.li_count));
+            const float light_pdf = 0.5 / (PI * pdf_factor);
             const float bsdf_pdf = ray.pdf;
 
             const float mis_weight = power_heuristic(bsdf_pdf, light_pdf);
@@ -1453,11 +1911,10 @@ vec3 Evaluate_LightColor(const ray_data_t ray, const hit_data_t inter, const vec
         if (d > l.SPH_RADIUS) {
             const float temp = sqrt(d * d - l.SPH_RADIUS * l.SPH_RADIUS);
             const float disk_radius = (temp * l.SPH_RADIUS) / d;
-            float disk_dist = dot(ro, disk_normal) - dot(l.SPH_POS, disk_normal);
+            const float disk_dist = l.SPH_RADIUS > 0.0 ? ((temp * disk_radius) / l.SPH_RADIUS) : d;
 
             const float sampled_area = PI * disk_radius * disk_radius;
             const float cos_theta = dot(rd, disk_normal);
-            disk_dist /= cos_theta;
 
             const float light_pdf = (disk_dist * disk_dist) / (sampled_area * cos_theta * pdf_factor);
             const float bsdf_pdf = ray.pdf;
@@ -1493,17 +1950,24 @@ vec3 Evaluate_LightColor(const ray_data_t ray, const hit_data_t inter, const vec
             lcol *= spread_attenuation(rd, light_forward, l.RECT_TAN_HALF_SPREAD, l.RECT_SPREAD_NORMALIZATION);
         }
 
-        float light_pdf;
+        vec3 cpos = light_pos, cu = light_u, cv = light_v;
+        float carea = l.RECT_AREA;
+        bool in_cone = true;
+        if (l.RECT_SPREAD_NORMALIZATION > 0.0) {
+            in_cone = spread_clamp_rect(ro, l.RECT_TAN_HALF_SPREAD, cpos, cu, cv, carea);
+        }
+
+        float light_pdf = 0.0;
+        if (in_cone) {
 #if USE_SPHERICAL_AREA_LIGHT_SAMPLING
-        vec3 _unused;
-        light_pdf = SampleSphericalRectangle(ro, light_pos, light_u, light_v, vec2(0.0), _unused) / pdf_factor;
-        if (light_pdf == 0.0)
+            vec3 _unused;
+            light_pdf = SampleSphericalRectangle(ro, cpos, cu, cv, vec2(0.0), _unused) / pdf_factor;
 #endif
-        {
-            const vec3 light_forward = normalize(cross(light_u, light_v));
-            const float light_area = l.RECT_AREA;
-            const float cos_theta = dot(rd, light_forward);
-            light_pdf = (inter.t * inter.t) / (light_area * cos_theta * pdf_factor);
+            if (light_pdf == 0.0) {
+                const float light_area = carea;
+                const float cos_theta = dot(rd, light_forward);
+                light_pdf = (inter.t * inter.t) / (light_area * cos_theta * pdf_factor);
+            }
         }
 
         const float bsdf_pdf = ray.pdf;
@@ -1518,20 +1982,31 @@ vec3 Evaluate_LightColor(const ray_data_t ray, const hit_data_t inter, const vec
             lcol *= spread_attenuation(rd, light_forward, l.DISK_TAN_HALF_SPREAD, l.DISK_SPREAD_NORMALIZATION);
         }
 
-        const float light_area = l.DISK_AREA;
-        const float plane_dist = dot(light_forward, light_pos);
+        vec3 cpos = light_pos, cu = light_u, cv = light_v;
+        float carea = l.DISK_AREA;
+        bool in_cone = true;
+        if (l.DISK_SPREAD_NORMALIZATION > 0.0) {
+            in_cone = (spread_clamp_disk(ro, l.DISK_TAN_HALF_SPREAD, cpos, cu, cv, carea) != 0);
+        }
+
+        const float light_area = carea;
         const float cos_theta = dot(rd, light_forward);
 
-        const float light_pdf = (inter.t * inter.t) / (light_area * cos_theta * pdf_factor);
+        const float light_pdf = in_cone ? (inter.t * inter.t) / (light_area * cos_theta * pdf_factor) : 0.0;
         const float bsdf_pdf = ray.pdf;
 
         const float mis_weight = power_heuristic(bsdf_pdf, light_pdf);
         lcol *= mis_weight;
     } else if (l_type == LIGHT_TYPE_LINE) {
+        const vec3 light_pos = l.LINE_POS;
         const vec3 light_dir = l.LINE_V;
-        const float light_area = l.LINE_AREA;
+        const float light_area = 0.5 * l.LINE_AREA;
 
-        const float cos_theta = 1.0 - abs(dot(rd, light_dir));
+        const vec3 hit_pos = ro + inter.t * rd;
+        const vec3 to_hit = hit_pos - light_pos;
+        const vec3 normal = normalize(to_hit - dot(to_hit, light_dir) * light_dir);
+
+        const float cos_theta = -dot(rd, normal);
 
         const float light_pdf = (inter.t * inter.t) / (light_area * cos_theta * pdf_factor);
         const float bsdf_pdf = ray.pdf;
@@ -1548,7 +2023,7 @@ struct surface_t {
 };
 
 vec3 Evaluate_DiffuseNode(const light_sample_t ls, const ray_data_t ray, const surface_t surf,
-                          const vec3 base_color, const float roughness, const float mix_weight,
+                          const vec3 base_color, const float roughness,
                           const bool use_mis, inout shadow_ray_t sh_r) {
     const vec3 I = vec3(ray.d[0], ray.d[1], ray.d[2]);
 
@@ -1560,7 +2035,7 @@ vec3 Evaluate_DiffuseNode(const light_sample_t ls, const ray_data_t ray, const s
         mis_weight = power_heuristic(ls.pdf, bsdf_pdf);
     }
 
-    const vec3 lcol = ls.col * diff_col.xyz * (mix_weight * mis_weight / ls.pdf);
+    const vec3 lcol = ls.col * diff_col.xyz * (mis_weight / ls.pdf);
 
     [[dont_flatten]] if (!ls.cast_shadow) {
         // apply light immediately
@@ -1578,7 +2053,7 @@ vec3 Evaluate_DiffuseNode(const light_sample_t ls, const ray_data_t ray, const s
 }
 
 void Sample_DiffuseNode(const ray_data_t ray, const surface_t surf, const vec3 base_color,
-                        const float roughness, const vec2 rand, const float mix_weight, inout ray_data_t new_ray) {
+                        const float roughness, const vec2 rand, inout ray_data_t new_ray) {
     const vec3 I = vec3(ray.d[0], ray.d[1], ray.d[2]);
 
     vec3 V;
@@ -1591,16 +2066,15 @@ void Sample_DiffuseNode(const ray_data_t ray, const surface_t surf, const vec3 b
     new_ray.o[0] = new_o[0]; new_ray.o[1] = new_o[1]; new_ray.o[2] = new_o[2];
     new_ray.d[0] = V[0]; new_ray.d[1] = V[1]; new_ray.d[2] = V[2];
 
-    new_ray.c[0] = F[0] * mix_weight / F[3];
-    new_ray.c[1] = F[1] * mix_weight / F[3];
-    new_ray.c[2] = F[2] * mix_weight / F[3];
+    new_ray.c[0] = F[0] / F[3];
+    new_ray.c[1] = F[1] / F[3];
+    new_ray.c[2] = F[2] / F[3];
     new_ray.pdf = F[3];
     new_ray.cone_spread += MAX_CONE_SPREAD_INCREMENT;
 }
 
 vec3 Evaluate_GlossyNode(const light_sample_t ls, const ray_data_t ray, const surface_t surf,
                          const vec3 base_color, const float roughness, const float regularize_alpha,
-                         const float spec_ior, const float spec_F0, const float mix_weight,
                          const bool use_mis, inout shadow_ray_t sh_r) {
     const vec3 I = vec3(ray.d[0], ray.d[1], ray.d[2]);
     const vec3 H = normalize(ls.L - I);
@@ -1615,14 +2089,15 @@ vec3 Evaluate_GlossyNode(const light_sample_t ls, const ray_data_t ray, const su
     }
 
     const vec4 spec_col = Evaluate_GGXSpecular_BSDF(
-        view_dir_ts, sampled_normal_ts, light_dir_ts, alpha, spec_ior, spec_F0, base_color, base_color);
+        view_dir_ts, sampled_normal_ts, light_dir_ts, alpha, 1.0, 0.0, base_color, base_color,
+        0.0, base_color, base_color, true);
     const float bsdf_pdf = spec_col[3];
 
     float mis_weight = 1.0;
     if (use_mis && ls.area > 0.0) {
         mis_weight = power_heuristic(ls.pdf, bsdf_pdf);
     }
-    const vec3 lcol = ls.col * spec_col.rgb * (mix_weight * mis_weight / ls.pdf);
+    const vec3 lcol = ls.col * spec_col.rgb * (mis_weight / ls.pdf);
 
     [[dont_flatten]] if (!ls.cast_shadow) {
         // apply light immediately
@@ -1642,14 +2117,14 @@ vec3 Evaluate_GlossyNode(const light_sample_t ls, const ray_data_t ray, const su
 }
 
 void Sample_GlossyNode(const ray_data_t ray, const surface_t surf, const vec3 base_color,
-                       const float roughness, const float regularize_alpha, const float spec_ior,
-                       const float spec_F0, const vec2 rand, const float mix_weight,
-                       inout ray_data_t new_ray) {
+                       const float roughness, const float regularize_alpha,
+                       const vec2 rand, inout ray_data_t new_ray) {
     const vec3 I = vec3(ray.d[0], ray.d[1], ray.d[2]);
     const vec2 alpha = calc_alpha(roughness, 0.0, regularize_alpha);
 
     vec3 V;
-    const vec4 F = Sample_GGXSpecular_BSDF(surf.T, surf.B, surf.N, I, alpha, spec_ior, spec_F0, base_color, base_color, rand, V);
+    const vec4 F = Sample_GGXSpecular_BSDF(surf.T, surf.B, surf.N, I, alpha, 1.0, 0.0, base_color, base_color,
+                                           0.0, base_color, base_color, true, rand, V);
 
     new_ray.depth = pack_ray_type(RAY_TYPE_SPECULAR);
     new_ray.depth |= mask_ray_depth(ray.depth) + pack_ray_depth(0, 1, 0, 0);
@@ -1658,16 +2133,16 @@ void Sample_GlossyNode(const ray_data_t ray, const surface_t surf, const vec3 ba
     new_ray.o[0] = new_o[0]; new_ray.o[1] = new_o[1]; new_ray.o[2] = new_o[2];
     new_ray.d[0] = V[0]; new_ray.d[1] = V[1]; new_ray.d[2] = V[2];
 
-    new_ray.c[0] = F[0] * mix_weight / F[3];
-    new_ray.c[1] = F[1] * mix_weight / F[3];
-    new_ray.c[2] = F[2] * mix_weight / F[3];
+    new_ray.c[0] = F[0] / F[3];
+    new_ray.c[1] = F[1] / F[3];
+    new_ray.c[2] = F[2] / F[3];
     new_ray.pdf = F[3];
     new_ray.cone_spread += MAX_CONE_SPREAD_INCREMENT * min(alpha.x, alpha.y);
 }
 
 vec3 Evaluate_RefractiveNode(const light_sample_t ls, const ray_data_t ray, const surface_t surf,
                              const vec3 base_color, const float roughness, const float regularize_alpha,
-                             const float eta, const float mix_weight, const bool use_mis, inout shadow_ray_t sh_r) {
+                             const float eta, const bool use_mis, inout shadow_ray_t sh_r) {
     const vec3 I = vec3(ray.d[0], ray.d[1], ray.d[2]);
     const vec3 H = normalize(ls.L - I * eta);
     const vec3 view_dir_ts = tangent_from_world(surf.T, surf.B, surf.N, -I);
@@ -1676,14 +2151,14 @@ vec3 Evaluate_RefractiveNode(const light_sample_t ls, const ray_data_t ray, cons
 
     const vec4 refr_col =
         Evaluate_GGXRefraction_BSDF(view_dir_ts, sampled_normal_ts, light_dir_ts,
-                                    calc_alpha(roughness, 0.0, regularize_alpha), eta, base_color);
+                                    calc_alpha(roughness, 0.0, regularize_alpha), eta, base_color, false, false);
     const float bsdf_pdf = refr_col[3];
 
     float mis_weight = 1.0;
     if (use_mis && ls.area > 0.0) {
         mis_weight = power_heuristic(ls.pdf, bsdf_pdf);
     }
-    const vec3 lcol = ls.col * refr_col.rgb * (mix_weight * mis_weight / ls.pdf);
+    const vec3 lcol = ls.col * refr_col.rgb * (mis_weight / ls.pdf);
 
     [[dont_flatten]] if (!ls.cast_shadow) {
         // apply light immediately
@@ -1702,13 +2177,13 @@ vec3 Evaluate_RefractiveNode(const light_sample_t ls, const ray_data_t ray, cons
 
 void Sample_RefractiveNode(const ray_data_t ray, const surface_t surf, const vec3 base_color,
                            const float roughness, const float regularize_alpha, const bool is_backfacing, const float int_ior,
-                           const float ext_ior, const vec2 rand, const float mix_weight, inout ray_data_t new_ray) {
+                           const float ext_ior, const vec2 rand, inout ray_data_t new_ray) {
     const vec3 I = vec3(ray.d[0], ray.d[1], ray.d[2]);
     const vec2 alpha = calc_alpha(roughness, 0.0, regularize_alpha);
     const float eta = is_backfacing ? (int_ior / ext_ior) : (ext_ior / int_ior);
 
     vec4 _V;
-    const vec4 F = Sample_GGXRefraction_BSDF(surf.T, surf.B, surf.N, I, alpha, eta, base_color, rand, _V);
+    const vec4 F = Sample_GGXRefraction_BSDF(surf.T, surf.B, surf.N, I, alpha, eta, base_color, false, false, rand, _V);
 
     const vec3 V = _V.xyz;
     const float m = _V[3];
@@ -1716,9 +2191,9 @@ void Sample_RefractiveNode(const ray_data_t ray, const surface_t surf, const vec
     new_ray.depth = pack_ray_type(RAY_TYPE_REFR);
     new_ray.depth |= mask_ray_depth(ray.depth) + pack_ray_depth(0, 0, 1, 0);
 
-    new_ray.c[0] = F[0] * mix_weight / F[3];
-    new_ray.c[1] = F[1] * mix_weight / F[3];
-    new_ray.c[2] = F[2] * mix_weight / F[3];
+    new_ray.c[0] = F[0] / F[3];
+    new_ray.c[1] = F[1] / F[3];
+    new_ray.c[2] = F[2] / F[3];
     new_ray.pdf = F[3];
 
     if (!is_backfacing) {
@@ -1739,50 +2214,44 @@ struct diff_params_t {
     vec3 base_color;
     vec3 sheen_color;
     float roughness;
+    float sheen_roughness;
 };
 
 struct spec_params_t {
     vec3 tmp_col;
     float roughness;
     float ior;
+    float fresnel_ior;
     float F0;
     float anisotropy;
+    float metallic;
+    vec3 metal_f0;
+    vec3 metal_f82_b;
 };
 
-struct clearcoat_params_t {
+struct coat_params_t {
+    float weight;
     float roughness;
     float ior;
     float F0;
 };
 
 struct transmission_params_t {
-    float roughness;
-    float int_ior;
     float eta;
-    float fresnel;
     bool backfacing;
 };
 
 vec3 Evaluate_PrincipledNode(const light_sample_t ls, const ray_data_t ray,
                              const surface_t surf, const lobe_weights_t lobe_weights,
                              const diff_params_t diff, const spec_params_t spec,
-                             const clearcoat_params_t coat, const transmission_params_t trans,
+                             const coat_params_t coat, const transmission_params_t trans,
                              const float metallic, const float transmission, const float N_dot_L,
-                             const float mix_weight, const bool use_mis, const float regularize_alpha,
+                             const bool use_mis, const float regularize_alpha,
                              inout shadow_ray_t sh_r) {
     const vec3 I = vec3(ray.d[0], ray.d[1], ray.d[2]);
 
     vec3 lcol = vec3(0.0);
     float bsdf_pdf = 0.0;
-
-    [[dont_flatten]] if (lobe_weights.diffuse > 1e-7 && (ls.ray_flags & RAY_TYPE_DIFFUSE_BIT) != 0 && N_dot_L > 0.0) {
-        vec4 diff_col = Evaluate_PrincipledDiffuse_BSDF(-I, surf.N, ls.L, diff.roughness, diff.base_color,
-                                                        diff.sheen_color, false);
-        bsdf_pdf += lobe_weights.diffuse * diff_col[3];
-        diff_col *= (1.0 - metallic) * (1.0 - transmission);
-
-        lcol += ls.col * N_dot_L * diff_col.rgb / (PI * ls.pdf);
-    }
 
     vec3 H;
     [[flatten]] if (N_dot_L > 0.0) {
@@ -1795,38 +2264,62 @@ vec3 Evaluate_PrincipledNode(const light_sample_t ls, const ray_data_t ray,
     const vec3 light_dir_ts = tangent_from_world(surf.T, surf.B, surf.N, ls.L);
     const vec3 sampled_normal_ts = tangent_from_world(surf.T, surf.B, surf.N, H);
 
+    [[dont_flatten]] if (lobe_weights.diffuse > 0.0 && N_dot_L > 0.0 && (ls.ray_flags & RAY_TYPE_DIFFUSE_BIT) != 0) {
+        vec4 diff_col = Evaluate_OrenDiffuse_BSDF(-I, surf.N, ls.L, diff.roughness, diff.base_color);
+        bsdf_pdf += lobe_weights.diffuse * diff_col[3];
+
+        const float FH_sampled =
+            (fresnel_dielectric_cos(dot(view_dir_ts, sampled_normal_ts), spec.fresnel_ior) - spec.F0) /
+            (1.0 - spec.F0);
+        const vec3 spec_col_sampled = mix(spec.tmp_col, vec3(1.0), FH_sampled);
+        const vec3 diff_spec_atten_sampled = clamp(vec3(1.0) - spec_col_sampled, vec3(0.0), vec3(1.0));
+
+        diff_col.rgb *= (1.0 - metallic) * (1.0 - transmission) * diff_spec_atten_sampled;
+
+        lcol += ls.col * diff_col.rgb / ls.pdf;
+    }
+
+    [[dont_flatten]] if (lobe_weights.sheen > 0.0 && N_dot_L > 0.0 && (ls.ray_flags & RAY_TYPE_DIFFUSE_BIT) != 0) {
+        vec4 sheen_col = Evaluate_PrincipledSheen_BSDF(-I, surf.N, ls.L, diff.sheen_roughness);
+        bsdf_pdf += lobe_weights.sheen * sheen_col[3];
+        sheen_col.rgb *= diff.sheen_color;
+
+        lcol += ls.col * sheen_col.rgb / ls.pdf;
+    }
+
     const vec2 spec_alpha = calc_alpha(spec.roughness, spec.anisotropy, regularize_alpha);
-    [[dont_flatten]] if (lobe_weights.specular > 0.0 && (ls.ray_flags & RAY_TYPE_SPECULAR_BIT) != 0 && spec_alpha.x * spec_alpha.y >= 1e-7 && N_dot_L > 0.0) {
+    [[dont_flatten]] if (lobe_weights.specular > 0.0 && spec_alpha.x * spec_alpha.y >= 1e-7 && N_dot_L > 0.0 && (ls.ray_flags & RAY_TYPE_SPECULAR_BIT) != 0) {
         const vec4 spec_col = Evaluate_GGXSpecular_BSDF(
-            view_dir_ts, sampled_normal_ts, light_dir_ts, spec_alpha, spec.ior, spec.F0, spec.tmp_col, vec3(1.0));
+            view_dir_ts, sampled_normal_ts, light_dir_ts, spec_alpha, spec.fresnel_ior, spec.F0, spec.tmp_col,
+            vec3(1.0), spec.metallic, spec.metal_f0, spec.metal_f82_b, true);
         bsdf_pdf += lobe_weights.specular * spec_col[3];
         lcol += ls.col * spec_col.rgb / ls.pdf;
     }
 
     const vec2 coat_alpha = calc_alpha(coat.roughness, 0.0, regularize_alpha);
-    [[dont_flatten]] if (lobe_weights.clearcoat > 0.0 && (ls.ray_flags & RAY_TYPE_SPECULAR_BIT) != 0 && coat_alpha.x * coat_alpha.y >= 1e-7 && N_dot_L > 0.0) {
-        const vec4 clearcoat_col = Evaluate_PrincipledClearcoat_BSDF(
+    [[dont_flatten]] if (lobe_weights.clearcoat > 0.0 && coat_alpha.x * coat_alpha.y >= 1e-7 && N_dot_L > 0.0 && (ls.ray_flags & RAY_TYPE_SPECULAR_BIT) != 0) {
+        const vec4 coat_col = Evaluate_PrincipledClearcoat_BSDF(
             view_dir_ts, sampled_normal_ts, light_dir_ts, coat_alpha.x, coat.ior, coat.F0);
-        bsdf_pdf += lobe_weights.clearcoat * clearcoat_col[3];
-        lcol += 0.25 * ls.col * clearcoat_col.rgb / ls.pdf;
+        bsdf_pdf += lobe_weights.clearcoat * coat_col[3];
+        lcol += ls.col * coat_col.rgb * coat.weight / ls.pdf;
     }
 
     [[dont_flatten]] if (lobe_weights.refraction > 0.0) {
         const vec2 refr_spec_alpha = calc_alpha(spec.roughness, 0.0, regularize_alpha);
-        [[dont_flatten]] if (trans.fresnel != 0.0 && (ls.ray_flags & RAY_TYPE_SPECULAR_BIT) != 0 && refr_spec_alpha.x * refr_spec_alpha.y >= 1e-7 && N_dot_L > 0.0) {
-            const vec4 spec_col =
-                Evaluate_GGXSpecular_BSDF(view_dir_ts, sampled_normal_ts, light_dir_ts, refr_spec_alpha,
-                                          1.0 /* ior */, 0.0 /* F0 */, vec3(1.0), vec3(1.0));
-            bsdf_pdf += lobe_weights.refraction * trans.fresnel * spec_col[3];
-            lcol += ls.col * spec_col.rgb * (trans.fresnel / ls.pdf);
+        const float trans_fresnel = fresnel_dielectric_cos(dot(view_dir_ts, sampled_normal_ts), 1.0 / trans.eta);
+        [[dont_flatten]] if (refr_spec_alpha.x * refr_spec_alpha.y >= 1e-7 && N_dot_L > 0.0 && (ls.ray_flags & RAY_TYPE_SPECULAR_BIT) != 0) {
+            const vec4 spec_col = Evaluate_GGXRefractionSpecular_BSDF(
+                view_dir_ts, sampled_normal_ts, light_dir_ts, refr_spec_alpha, 1.0 / trans.eta,
+                F0_from_IOR(1.0 / trans.eta), vec3(1.0), vec3(1.0), true);
+            bsdf_pdf += lobe_weights.refraction * trans_fresnel * spec_col[3];
+            lcol += ls.col * spec_col.rgb / ls.pdf;
         }
-
-        const vec2 refr_trans_alpha = calc_alpha(trans.roughness, 0.0, regularize_alpha);
-        [[dont_flatten]] if (trans.fresnel != 1.0 && (ls.ray_flags & RAY_TYPE_REFR_BIT) != 0 && refr_trans_alpha.x * refr_trans_alpha.y >= 1e-7 && N_dot_L < 0.0) {
+        [[dont_flatten]] if (refr_spec_alpha.x * refr_spec_alpha.y >= 1e-7 && N_dot_L < 0.0 && (ls.ray_flags & RAY_TYPE_REFR_BIT) != 0) {
             const vec4 refr_col = Evaluate_GGXRefraction_BSDF(
-                view_dir_ts, sampled_normal_ts, light_dir_ts, refr_trans_alpha, trans.eta, diff.base_color);
-            bsdf_pdf += lobe_weights.refraction * (1.0 - trans.fresnel) * refr_col[3];
-            lcol += ls.col * refr_col.rgb * ((1.0 - trans.fresnel) / ls.pdf);
+                view_dir_ts, sampled_normal_ts, light_dir_ts, refr_spec_alpha, trans.eta,
+                sqrt(diff.base_color), true, true);
+            bsdf_pdf += lobe_weights.refraction * (1.0 - trans_fresnel) * refr_col[3];
+            lcol += ls.col * refr_col.rgb / ls.pdf;
         }
     }
 
@@ -1834,7 +2327,7 @@ vec3 Evaluate_PrincipledNode(const light_sample_t ls, const ray_data_t ray,
     [[flatten]] if (use_mis && ls.area > 0.0) {
         mis_weight = power_heuristic(ls.pdf, bsdf_pdf);
     }
-    lcol *= mix_weight * mis_weight;
+    lcol *= mis_weight;
 
     [[dont_flatten]] if (!ls.cast_shadow) {
         // apply light immediately
@@ -1853,9 +2346,9 @@ vec3 Evaluate_PrincipledNode(const light_sample_t ls, const ray_data_t ray,
 
 void Sample_PrincipledNode(const ray_data_t ray, const surface_t surf,
                            const lobe_weights_t lobe_weights, const diff_params_t diff,
-                           const spec_params_t spec, const clearcoat_params_t coat,
+                           const spec_params_t spec, const coat_params_t coat,
                            const transmission_params_t trans, const float metallic, const float transmission,
-                           const vec2 rand, float mix_rand, const float mix_weight, const float regularize_alpha,
+                           const vec2 rand, float lobe_rand, const float regularize_alpha,
                            inout ray_data_t new_ray) {
     const vec3 I = vec3(ray.d[0], ray.d[1], ray.d[2]);
 
@@ -1864,16 +2357,28 @@ void Sample_PrincipledNode(const ray_data_t ray, const surface_t surf,
     // NOTE: transparency depth is not accounted here
     const int total_depth = diff_depth + spec_depth + refr_depth;
 
-    [[dont_flatten]] if (mix_rand < lobe_weights.diffuse) {
+    [[dont_flatten]] if (lobe_rand < lobe_weights.diffuse) {
         //
         // Diffuse lobe
         //
         if (diff_depth < get_diff_depth(g_params.max_ray_depth) && total_depth < g_params.max_total_depth) {
             vec3 V;
-            vec4 F = Sample_PrincipledDiffuse_BSDF(surf.T, surf.B, surf.N, I, diff.roughness,
-                                                   diff.base_color, diff.sheen_color, false, rand, V);
-            F.rgb *= (1.0 - metallic) * (1.0 - transmission);
-            //F[3] *= lobe_weights.diffuse;
+            vec4 F = Sample_OrenDiffuse_BSDF(surf.T, surf.B, surf.N, I, diff.roughness, diff.base_color, rand, V);
+            const float pdf = F[3] * lobe_weights.diffuse;
+
+            const vec3 view_dir_ts = normalize(tangent_from_world(surf.T, surf.B, surf.N, -I));
+            const vec2 spec_alpha = calc_alpha(spec.roughness, spec.anisotropy, regularize_alpha);
+            vec3 sampled_normal_ts = vec3(0.0, 0.0, 1.0);
+            if (spec_alpha.x * spec_alpha.y >= 1e-7) {
+                sampled_normal_ts = SampleGGX_VNDF(view_dir_ts, spec_alpha, rand);
+            }
+            const float FH_sampled =
+                (fresnel_dielectric_cos(dot(view_dir_ts, sampled_normal_ts), spec.fresnel_ior) - spec.F0) /
+                (1.0 - spec.F0);
+            const vec3 spec_col_sampled = mix(spec.tmp_col, vec3(1.0), FH_sampled);
+            const vec3 diff_spec_atten_sampled = clamp(vec3(1.0) - spec_col_sampled, vec3(0.0), vec3(1.0));
+
+            F.rgb *= (1.0 - metallic) * (1.0 - transmission) * diff_spec_atten_sampled;
 
             new_ray.depth = pack_ray_type(RAY_TYPE_DIFFUSE);
             new_ray.depth |= mask_ray_depth(ray.depth) + pack_ray_depth(1, 0, 0, 0);
@@ -1882,37 +2387,62 @@ void Sample_PrincipledNode(const ray_data_t ray, const surface_t surf,
             new_ray.o[0] = new_o[0]; new_ray.o[1] = new_o[1]; new_ray.o[2] = new_o[2];
             new_ray.d[0] = V[0]; new_ray.d[1] = V[1]; new_ray.d[2] = V[2];
 
-            new_ray.c[0] = F[0] * mix_weight / lobe_weights.diffuse;
-            new_ray.c[1] = F[1] * mix_weight / lobe_weights.diffuse;
-            new_ray.c[2] = F[2] * mix_weight / lobe_weights.diffuse;
-            new_ray.pdf = F[3];
+            new_ray.c[0] = F[0] / pdf;
+            new_ray.c[1] = F[1] / pdf;
+            new_ray.c[2] = F[2] / pdf;
+            new_ray.pdf = pdf;
             new_ray.cone_spread += MAX_CONE_SPREAD_INCREMENT;
         }
-    } else [[dont_flatten]] if (mix_rand < lobe_weights.diffuse + lobe_weights.specular) {
+    } else [[dont_flatten]] if (lobe_rand < lobe_weights.diffuse + lobe_weights.sheen) {
+        //
+        // Sheen lobe
+        //
+        if (diff_depth < get_diff_depth(g_params.max_ray_depth) && total_depth < g_params.max_total_depth) {
+            vec3 V;
+            vec4 F = Sample_PrincipledSheen_BSDF(surf.T, surf.B, surf.N, I, diff.sheen_roughness, rand, V);
+            const float pdf = F[3] * lobe_weights.sheen;
+
+            F.rgb *= diff.sheen_color;
+
+            new_ray.depth = pack_ray_type(RAY_TYPE_DIFFUSE);
+            new_ray.depth |= mask_ray_depth(ray.depth) + pack_ray_depth(1, 0, 0, 0);
+
+            const vec3 new_o = offset_ray(surf.P, surf.plane_N);
+            new_ray.o[0] = new_o[0]; new_ray.o[1] = new_o[1]; new_ray.o[2] = new_o[2];
+            new_ray.d[0] = V[0]; new_ray.d[1] = V[1]; new_ray.d[2] = V[2];
+
+            new_ray.c[0] = F[0] / pdf;
+            new_ray.c[1] = F[1] / pdf;
+            new_ray.c[2] = F[2] / pdf;
+            new_ray.pdf = pdf;
+            new_ray.cone_spread += MAX_CONE_SPREAD_INCREMENT;
+        }
+    } else [[dont_flatten]] if (lobe_rand < lobe_weights.diffuse + lobe_weights.sheen + lobe_weights.specular) {
         //
         // Main specular lobe
         //
         if (spec_depth < get_spec_depth(g_params.max_ray_depth) && total_depth < g_params.max_total_depth) {
             const vec2 alpha = calc_alpha(spec.roughness, spec.anisotropy, regularize_alpha);
             vec3 V;
-            vec4 F = Sample_GGXSpecular_BSDF(surf.T, surf.B, surf.N, I, alpha,
-                                             spec.ior, spec.F0, spec.tmp_col, vec3(1.0), rand, V);
-            F[3] *= lobe_weights.specular;
+            vec4 F = Sample_GGXSpecular_BSDF(surf.T, surf.B, surf.N, I, alpha, spec.fresnel_ior, spec.F0,
+                                             spec.tmp_col, vec3(1.0), spec.metallic, spec.metal_f0,
+                                             spec.metal_f82_b, true, rand, V);
+            const float pdf = F[3] * lobe_weights.specular;
 
             new_ray.depth = pack_ray_type(RAY_TYPE_SPECULAR);
             new_ray.depth |= mask_ray_depth(ray.depth) + pack_ray_depth(0, 1, 0, 0);
 
-            new_ray.c[0] = F[0] * mix_weight / F[3];
-            new_ray.c[1] = F[1] * mix_weight / F[3];
-            new_ray.c[2] = F[2] * mix_weight / F[3];
-            new_ray.pdf = F[3];
+            new_ray.c[0] = F[0] / pdf;
+            new_ray.c[1] = F[1] / pdf;
+            new_ray.c[2] = F[2] / pdf;
+            new_ray.pdf = pdf;
 
             const vec3 new_o = offset_ray(surf.P, surf.plane_N);
             new_ray.o[0] = new_o[0]; new_ray.o[1] = new_o[1]; new_ray.o[2] = new_o[2];
             new_ray.d[0] = V [0]; new_ray.d[1] = V[1]; new_ray.d[2] = V[2];
             new_ray.cone_spread += MAX_CONE_SPREAD_INCREMENT * min(alpha.x, alpha.y);
         }
-    } else [[dont_flatten]] if (mix_rand < lobe_weights.diffuse + lobe_weights.specular + lobe_weights.clearcoat) {
+    } else [[dont_flatten]] if (lobe_rand < lobe_weights.diffuse + lobe_weights.sheen + lobe_weights.specular + lobe_weights.clearcoat) {
         //
         // Clearcoat lobe (secondary specular)
         //
@@ -1921,79 +2451,109 @@ void Sample_PrincipledNode(const ray_data_t ray, const surface_t surf,
             vec3 V;
             vec4 F = Sample_PrincipledClearcoat_BSDF(surf.T, surf.B, surf.N, I, alpha,
                                                      coat.ior, coat.F0, rand, V);
-            F[3] *= lobe_weights.clearcoat;
+            const float pdf = F[3] * lobe_weights.clearcoat;
 
             new_ray.depth = pack_ray_type(RAY_TYPE_SPECULAR);
             new_ray.depth |= mask_ray_depth(ray.depth) + pack_ray_depth(0, 1, 0, 0);
 
-            new_ray.c[0] = 0.25 * F[0] * mix_weight / F[3];
-            new_ray.c[1] = 0.25 * F[1] * mix_weight / F[3];
-            new_ray.c[2] = 0.25 * F[2] * mix_weight / F[3];
-            new_ray.pdf = F[3];
+            new_ray.c[0] = coat.weight * F[0] / pdf;
+            new_ray.c[1] = coat.weight * F[1] / pdf;
+            new_ray.c[2] = coat.weight * F[2] / pdf;
+            new_ray.pdf = pdf;
 
             const vec3 new_o = offset_ray(surf.P, surf.plane_N);
             new_ray.o[0] = new_o[0]; new_ray.o[1] = new_o[1]; new_ray.o[2] = new_o[2];
             new_ray.d[0] = V[0]; new_ray.d[1] = V[1]; new_ray.d[2] = V[2];
             new_ray.cone_spread += MAX_CONE_SPREAD_INCREMENT * alpha;
         }
-    } else /*if (mix_rand < lobe_weights.diffuse + lobe_weights.specular + lobe_weights.clearcoat + lobe_weights.refraction)*/ {
+    } else /*if (lobe_rand < lobe_weights.diffuse + lobe_weights.sheen + lobe_weights.specular + lobe_weights.clearcoat + lobe_weights.refraction)*/ {
         //
         // Refraction/reflection lobes
         //
-        mix_rand -= lobe_weights.diffuse + lobe_weights.specular + lobe_weights.clearcoat;
-        mix_rand /= lobe_weights.refraction;
-        [[dont_flatten]] if (((mix_rand >= trans.fresnel && refr_depth < get_refr_depth(g_params.max_ray_depth)) ||
-                                (mix_rand < trans.fresnel && spec_depth < get_spec_depth(g_params.max_ray_depth))) &&
+        const float alpha = calc_alpha(spec.roughness, 0.0, regularize_alpha).x;
+
+        const vec3 view_dir_ts = normalize(tangent_from_world(surf.T, surf.B, surf.N, -I));
+        vec3 sampled_normal_ts = vec3(0.0, 0.0, 1.0);
+        if (sqr(alpha) >= 1e-7) {
+            sampled_normal_ts = SampleGGX_VNDF(view_dir_ts, vec2(alpha), rand);
+        }
+        const float trans_fresnel = fresnel_dielectric_cos(dot(view_dir_ts, sampled_normal_ts), 1.0 / trans.eta);
+
+        lobe_rand -= lobe_weights.diffuse + lobe_weights.sheen + lobe_weights.specular + lobe_weights.clearcoat;
+        lobe_rand /= lobe_weights.refraction;
+        [[dont_flatten]] if (((lobe_rand >= trans_fresnel && refr_depth < get_refr_depth(g_params.max_ray_depth)) ||
+                                (lobe_rand < trans_fresnel && spec_depth < get_spec_depth(g_params.max_ray_depth))) &&
                                 total_depth < g_params.max_total_depth) {
             vec4 F;
             vec3 V;
-            [[dont_flatten]] if (mix_rand < trans.fresnel) {
-                const vec2 alpha = calc_alpha(spec.roughness, 0.0f, regularize_alpha);
-                F = Sample_GGXSpecular_BSDF(surf.T, surf.B, surf.N, I, alpha,
-                                            1.0 /* ior */, 0.0 /* F0 */, vec3(1.0), vec3(1.0), rand, V);
+            [[dont_flatten]] if (lobe_rand < trans_fresnel) {
+                F = Sample_GGXRefractionSpecular_BSDF(surf.T, surf.B, surf.N, I, vec2(alpha), 1.0 / trans.eta,
+                                                      F0_from_IOR(1.0 / trans.eta), vec3(1.0), vec3(1.0), true, rand, V);
+                F[3] *= trans_fresnel;
 
                 new_ray.depth = pack_ray_type(RAY_TYPE_SPECULAR);
                 new_ray.depth |= mask_ray_depth(ray.depth) + pack_ray_depth(0, 1, 0, 0);
 
                 const vec3 new_o = offset_ray(surf.P, surf.plane_N);
                 new_ray.o[0] = new_o[0]; new_ray.o[1] = new_o[1]; new_ray.o[2] = new_o[2];
-                new_ray.cone_spread += MAX_CONE_SPREAD_INCREMENT * min(alpha.x, alpha.y);
+                new_ray.cone_spread += MAX_CONE_SPREAD_INCREMENT * alpha;
             } else {
-                const vec2 alpha = calc_alpha(trans.roughness, 0.0f, regularize_alpha);
                 vec4 _V;
-                F = Sample_GGXRefraction_BSDF(surf.T, surf.B, surf.N, I, alpha,
-                                              trans.eta, diff.base_color, rand, _V);
+                F = Sample_GGXRefraction_BSDF(surf.T, surf.B, surf.N, I, vec2(alpha),
+                                              trans.eta, sqrt(diff.base_color), true, true, rand, _V);
                 V = _V.xyz;
+                F[3] *= (1.0 - trans_fresnel);
 
                 new_ray.depth = pack_ray_type(RAY_TYPE_REFR);
                 new_ray.depth |= mask_ray_depth(ray.depth) + pack_ray_depth(0, 0, 1, 0);
 
                 const vec3 new_o = offset_ray(surf.P, -surf.plane_N);
                 new_ray.o[0] = new_o[0]; new_ray.o[1] = new_o[1]; new_ray.o[2] = new_o[2];
-                new_ray.cone_spread += MAX_CONE_SPREAD_INCREMENT * min(alpha.x, alpha.y);
+                new_ray.cone_spread += MAX_CONE_SPREAD_INCREMENT * alpha;
 
                 if (!trans.backfacing) {
                     // Entering the surface, push new value
-                    push_ior_stack(new_ray.ior, trans.int_ior);
+                    push_ior_stack(new_ray.ior, spec.ior);
                 } else {
                     // Exiting the surface, pop the last ior value
                     pop_ior_stack(new_ray.ior, 1.0);
                 }
             }
 
-            F[3] *= lobe_weights.refraction;
+            const float pdf = F[3] * lobe_weights.refraction;
 
-            new_ray.c[0] = F[0] * mix_weight / F[3];
-            new_ray.c[1] = F[1] * mix_weight / F[3];
-            new_ray.c[2] = F[2] * mix_weight / F[3];
-            new_ray.pdf = F[3];
+            new_ray.c[0] = F[0] / pdf;
+            new_ray.c[1] = F[1] / pdf;
+            new_ray.c[2] = F[2] / pdf;
+            new_ray.pdf = pdf;
 
             new_ray.d[0] = V[0]; new_ray.d[1] = V[1]; new_ray.d[2] = V[2];
         }
     }
 }
 
-vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t ray, inout vec3 out_base_color, inout vec3 out_normals) {
+// BUCKET variants: the key pass routed the resolved material type (Mix chains included), so the
+// arm chain folds to the single arm of the bucket. No Mix (4) variant; deferred sky (7) compiles
+// for the primary image pass only, where the zero store is the base shade_sky adds the sky onto.
+#if !defined(BUCKET)
+#error "shade.comp.glsl only compiles as a -DBUCKET permutation"
+#elif BUCKET <= 6
+#define BUCKET_KIND 1 // material bucket: the arm chain folds
+#elif BUCKET == 8
+#define BUCKET_KIND 2 // area light: the light body is the whole function
+#elif BUCKET == 10
+#define BUCKET_KIND 3 // simple sky: the inline env body is the whole function
+#elif BUCKET == 9 && (CACHE_UPDATE || PRIMARY)
+#define BUCKET_KIND 4 // zero body: still stored (Update deposits it; the image pass needs a clean base)
+#elif BUCKET == 7 && PRIMARY && !CACHE_UPDATE
+#define BUCKET_KIND 4 // zero body: shade_sky (Primary) adds the deferred sky radiance on top of it
+#else
+#error "no shade variant for BUCKET=4, for deferred sky outside the primary image pass, or for void in a secondary image pass"
+#endif
+
+
+vec3 ShadeSurface(const int ray_slot, const hit_data_t inter, const ray_data_t ray, inout vec3 out_base_color,
+                  inout vec3 out_normals, inout float out_feature_w) {
     const vec3 ro = vec3(ray.o[0], ray.o[1], ray.o[2]);
     const vec3 rd = vec3(ray.d[0], ray.d[1], ray.d[2]);
 
@@ -2009,56 +2569,58 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
 
     const vec2 tex_rand = get_scrambled_2d_rand(rand_dim + RAND_DIM_TEX, rand_hash, g_params.iteration - 1);
 
-    [[dont_flatten]] if (inter.v < 0.0) {
-#if DETAILED_SKY
-        if (ray.cone_spread < g_params.sky_map_spread_angle) {
-            const uint index = atomicAdd(g_inout_counters[4], 1);
-            g_out_sky_rays[index] = ray_index;
-            return vec3(0.0);
-        }
-#endif
+#if BUCKET_KIND == 4
+    // zero contribution (void hit, or deferred sky whose radiance shade_sky adds later): main()
+    // still stores, so the sample base is clean and the feature temps get their zero-store.
+    return vec3(0.0);
+#elif BUCKET_KIND == 3
+    // key-routed simple-sky lane: the inline env body is the whole function, like the CPU
+    // ShadeSkySimpleSample body
 #if USE_HIERARCHICAL_NEE
-        const float pdf_factor = (total_depth < g_params.max_total_depth) ? (1.0 / inter.u) : -1.0;
+    const float sky_pdf_factor = (total_depth < g_params.max_total_depth) ? (1.0 / inter.u) : -1.0;
 #else
-        const float pdf_factor = (total_depth < g_params.max_total_depth) ? float(g_params.li_count) : -1.0;
+    const float sky_pdf_factor = (total_depth < g_params.max_total_depth) ? float(g_params.li_count) : -1.0;
 #endif
 
-        vec3 env_col = Evaluate_EnvColor(ray, pdf_factor, tex_rand);
+    vec3 sky_col = Evaluate_EnvColor(ray, sky_pdf_factor, tex_rand);
 #if !CACHE_UPDATE
-        env_col *= vec3(ray.c[0], ray.c[1], ray.c[2]);
+    sky_col *= vec3(ray.c[0], ray.c[1], ray.c[2]);
 #endif
 
-        const float sum = env_col.r + env_col.g + env_col.b;
-        if (sum > g_params.limit_direct) {
-            env_col *= (g_params.limit_direct / sum);
-        }
-
-        return env_col;
+    const float sky_sum = sky_col.r + sky_col.g + sky_col.b;
+    if (sky_sum > g_params.limit_direct) {
+        sky_col *= (g_params.limit_direct / sky_sum);
     }
 
+    return sky_col;
+#elif BUCKET_KIND == 2
+    // key-routed area-light lane: the light eval is the whole function, like the CPU
+    // ShadeAreaLightSample body
+    vec3 light_col = Evaluate_LightColor(ray, inter, tex_rand);
+#if !CACHE_UPDATE
+    light_col *= vec3(ray.c[0], ray.c[1], ray.c[2]);
+#endif
+
+    const float light_sum = light_col.r + light_col.g + light_col.b;
+    if (light_sum > g_params.limit_direct) {
+        light_col *= (g_params.limit_direct / light_sum);
+    }
+
+    return light_col;
+#else
+    // material bucket: the key routed every miss / area-light / void lane to its own bucket
+    // (verified by RAY_BUCKET_VERIFY), so this body only ever sees a surface hit
     const vec3 I = rd;
 
     surface_t surf;
     surf.P = ro + inter.t * rd;
 
-    [[dont_flatten]] if (inter.obj_index < 0) { // Area light intersection
-        vec3 lcol = Evaluate_LightColor(ray, inter, tex_rand);
-#if !CACHE_UPDATE
-        lcol *= vec3(ray.c[0], ray.c[1], ray.c[2]);
-#endif
-
-        const float sum = lcol.r + lcol.g + lcol.b;
-        if (sum > g_params.limit_direct) {
-            lcol *= (g_params.limit_direct / sum);
-        }
-
-        return lcol;
-    }
-
     const bool is_backfacing = (inter.prim_index < 0);
     const uint tri_index = is_backfacing ? -inter.prim_index - 1 : inter.prim_index;
 
-    material_t mat = g_materials[g_tri_materials[tri_index] & MATERIAL_INDEX_BITS];
+    // the key resolved front/back and the mix chain; broadcast first so the compiler scalarizes the
+    // record load and every texture handle derived from it (the padded cell gives one key per group)
+    material_t mat = g_materials[g_bucket_keys[subgroupBroadcastFirst(ray_slot)] & MATERIAL_INDEX_BITS];
 
     const mesh_instance_t mi = g_mesh_instances[inter.obj_index];
 
@@ -2087,15 +2649,11 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
     surf.T = cross(surf.B, surf.N);
 
     if (is_backfacing) {
-        if (((g_tri_materials[tri_index] >> 16u) & 0xffff) == 0xffff) {
-            return vec3(0.0);
-        } else {
-            mat = g_materials[(g_tri_materials[tri_index] >> 16u) & MATERIAL_INDEX_BITS];
-            surf.plane_N = -surf.plane_N;
-            surf.N = -surf.N;
-            surf.B = -surf.B;
-            surf.T = -surf.T;
-        }
+        // the key already routed void lanes and resolved the back material
+        surf.plane_N = -surf.plane_N;
+        surf.N = -surf.N;
+        surf.B = -surf.B;
+        surf.T = -surf.T;
     }
 
     surf.plane_N = TransformNormal(surf.plane_N, mi.inv_xform);
@@ -2124,49 +2682,22 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
     vec3 col = vec3(0.0);
 
     const vec2 mix_term_rand = get_scrambled_2d_rand(rand_dim + RAND_DIM_BSDF_PICK, rand_hash, g_params.iteration - 1);
-
-    float mix_rand = mix_term_rand.x;
-    float mix_weight = 1.0;
-
-    // resolve mix material
-    while (mat.type == MixNode) {
-        float mix_val = mat.tangent_rotation_or_strength;
-        if (mat.textures[BASE_TEXTURE] != 0xffffffff) {
-            mix_val *= SampleBilinear(mat.textures[BASE_TEXTURE], surf.uvs, 0, tex_rand, true /* YCoCg */, true /* SRGB */).r;
-        }
-
-        const float eta = is_backfacing ? (ext_ior / mat.ior) : (mat.ior / ext_ior);
-        const float RR = mat.ior != 0.0 ? fresnel_dielectric_cos(dot(I, surf.N), eta) : 1.0;
-
-        mix_val *= saturate(RR);
-
-        if (mix_rand > mix_val) {
-            mix_weight *= (mat.flags & MAT_FLAG_MIX_ADD) != 0 ? 1.0 / (1.0 - mix_val) : 1.0;
-
-            mat = g_materials[mat.textures[MIX_MAT1]];
-            mix_rand = (mix_rand - mix_val) / (1.0 - mix_val);
-        } else {
-            mix_weight *= (mat.flags & MAT_FLAG_MIX_ADD) != 0 ? 1.0 / mix_val : 1.0;
-
-            mat = g_materials[mat.textures[MIX_MAT2]];
-            mix_rand = mix_rand / mix_val;
-        }
-    }
+    // the key pass ran the mix-chain walk and wrote the resolved selection weight
+    float mix_weight = g_mix_weights[ray_slot];
 
     // apply normal map
     [[dont_flatten]] if (mat.textures[NORMALS_TEXTURE] != 0xffffffff) {
-        vec3 normals = vec3(SampleBilinear(mat.textures[NORMALS_TEXTURE], surf.uvs, 0, tex_rand).xy, 1.0);
+        vec3 normals = vec3(SampleBilinear_Uniform(mat.textures[NORMALS_TEXTURE], surf.uvs, 0, tex_rand).xy, 1.0);
+        normals = normals * 2.0 - 1.0;
+        // only the RECONSTRUCT_Z flag is mode-specific: bindless packs it in the index, atlas in the record
 #if BINDLESS
-        normals = normals * 2.0 - 1.0;
-        if ((mat.textures[NORMALS_TEXTURE] & TEX_RECONSTRUCT_Z_BIT) != 0) {
-            normals.z = sqrt(1.0 - dot(normals.xy, normals.xy));
-        }
+        const bool reconstruct_z = (mat.textures[NORMALS_TEXTURE] & TEX_RECONSTRUCT_Z_BIT) != 0;
 #else
-        normals = normals * 2.0 - 1.0;
-        if ((g_textures[mat.textures[NORMALS_TEXTURE]].size & ATLAS_TEX_RECONSTRUCT_Z_BIT) != 0) {
+        const bool reconstruct_z = (g_textures[mat.textures[NORMALS_TEXTURE]].size & ATLAS_TEX_RECONSTRUCT_Z_BIT) != 0;
+#endif
+        if (reconstruct_z) {
             normals.z = sqrt(1.0 - dot(normals.xy, normals.xy));
         }
-#endif
         vec3 in_normal = surf.N;
         surf.N = normalize(normals[0] * surf.T + normals[2] * surf.N + normals[1] * surf.B);
         if ((mat.normal_map_strength_unorm & 0xffff) != 0xffff) {
@@ -2195,7 +2726,7 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
 #endif
 
 #if CACHE_QUERY
-    if (mat.type != EmissiveNode) {
+    if (BUCKET != EmissiveNode) {
         cache_grid_params_t params;
         params.cam_pos_curr = g_params.cam_pos_and_exposure.xyz;
         params.log_base = RAD_CACHE_GRID_LOGARITHM_BASE;
@@ -2217,7 +2748,7 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
                 if (unpacked.sample_count > RAD_CACHE_SAMPLE_COUNT_THRESHOLD) {
                     vec3 color = unpacked.radiance;
                     color /= params.exposure;
-                    color *= vec3(ray.c[0], ray.c[1], ray.c[2]);
+                    color *= vec3(ray.c[0] * mix_weight, ray.c[1] * mix_weight, ray.c[2] * mix_weight);
                     return color;
                 }
             }
@@ -2230,11 +2761,15 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
     ls.col = ls.L = vec3(0.0);
     ls.area = ls.pdf = 0.0;
     ls.dist_mul = 1.0;
-    if (/*pi.should_add_direct_light() &&*/ g_params.li_count != 0 && mat.type != EmissiveNode) {
+    if (/*pi.should_add_direct_light() &&*/ g_params.li_count != 0 && BUCKET != EmissiveNode) {
         const float rand_pick_light = get_scrambled_2d_rand(rand_dim + RAND_DIM_LIGHT_PICK, rand_hash, g_params.iteration - 1).x;
         const vec2 rand_light_uv = get_scrambled_2d_rand(rand_dim + RAND_DIM_LIGHT, rand_hash, g_params.iteration - 1);
 
-        SampleLightSource(surf.P, surf.T, surf.B, surf.N, rand_pick_light, rand_light_uv, tex_rand, ls);
+        // refractive/Principled-transmissive events legitimately sample behind-surface lights; weight/cull off there
+        const vec3 pick_N = (BUCKET == RefractiveNode || (BUCKET == PrincipledNode && (mat.metallic_and_transmission >> 16u) != 0u))
+                                ? vec3(0.0)
+                                : surf.N;
+        SampleLightSource(surf.P, surf.T, surf.B, surf.N, pick_N, rand_pick_light, rand_light_uv, tex_rand, ls);
     }
     const float N_dot_L = dot(surf.N, ls.L);
 #endif
@@ -2242,7 +2777,7 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
     vec3 base_color = vec3(mat.base_color[0], mat.base_color[1], mat.base_color[2]);
     [[dont_flatten]] if (mat.textures[BASE_TEXTURE] != 0xffffffff) {
         const float base_lod = get_texture_lod(texSize(mat.textures[BASE_TEXTURE]), lambda);
-        base_color *= SampleBilinear(mat.textures[BASE_TEXTURE], surf.uvs, int(base_lod), tex_rand, true /* YCoCg */, true /* SRGB */).rgb;
+        base_color *= SampleBilinear_Uniform(mat.textures[BASE_TEXTURE], surf.uvs, int(base_lod), tex_rand, true /* YCoCg */, true /* SRGB */).rgb;
     }
 
     out_base_color = base_color;
@@ -2262,7 +2797,7 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
     float roughness = unpack_unorm_16(mat.roughness_and_anisotropic & 0xffff);
     [[dont_flatten]] if (mat.textures[ROUGH_TEXTURE] != 0xffffffff) {
         const float roughness_lod = get_texture_lod(texSize(mat.textures[ROUGH_TEXTURE]), lambda);
-        roughness *= SampleBilinear(mat.textures[ROUGH_TEXTURE], surf.uvs, int(roughness_lod), tex_rand, false /* YCoCg */, true /* SRGB */).r;
+        roughness *= SampleBilinear_Uniform(mat.textures[ROUGH_TEXTURE], surf.uvs, int(roughness_lod), tex_rand, false /* YCoCg */, true /* SRGB */).r;
     }
 #if CACHE_UPDATE
     roughness = max(roughness, RAD_CACHE_MIN_ROUGHNESS);
@@ -2272,6 +2807,7 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
 
     ray_data_t new_ray;
     new_ray.c[0] = new_ray.c[1] = new_ray.c[2] = 0.0;
+    new_ray.fw[0] = new_ray.fw[1] = new_ray.fw[2] = 0.0;
     [[unroll]] for (int i = 0; i < 4; ++i) {
         new_ray.ior[i] = ray.ior[i];
     }
@@ -2289,50 +2825,53 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
 
     const float regularize_alpha = (get_diff_depth(ray.depth) > 0) ? g_params.regularize_alpha : 0.0;
 
-    [[dont_flatten]] if (mat.type == DiffuseNode) {
+    // guide-feature blend state, mirrors Ref::ShadeSurface continuous blend:
+    // default is a fully-diffuse hit deferring base_color
+    float feature_w = 1.0;
+    vec3 feat_defer_col = base_color;
+
+    [[dont_flatten]] if (BUCKET == DiffuseNode) {
 #if USE_NEE
         [[dont_flatten]] if (ls.pdf > 0.0 && (ls.ray_flags & RAY_TYPE_DIFFUSE_BIT) != 0 && N_dot_L > 0.0) {
-            col += Evaluate_DiffuseNode(ls, ray, surf, base_color, roughness, mix_weight,
+            col += Evaluate_DiffuseNode(ls, ray, surf, base_color, roughness,
                                         (total_depth < g_params.max_total_depth), sh_r);
         }
 #endif
         [[dont_flatten]] if (diff_depth < get_diff_depth(g_params.max_ray_depth) && total_depth < g_params.max_total_depth) {
-            Sample_DiffuseNode(ray, surf, base_color, roughness, rand_bsdf_uv, mix_weight, new_ray);
+            Sample_DiffuseNode(ray, surf, base_color, roughness, rand_bsdf_uv, new_ray);
         }
-    } else [[dont_flatten]] if (mat.type == GlossyNode) {
-        const float specular = 0.5;
-        const float spec_ior = (2.0 / (1.0 - sqrt(0.08 * specular))) - 1.0;
-        const float spec_F0 = fresnel_dielectric_cos(1.0, spec_ior);
-
+    } else [[dont_flatten]] if (BUCKET == GlossyNode) {
+        // single specular closure: write-vs-defer blend from its diffuse share alone
+        feature_w = smoothstep(0.0, 0.5, smoothstep(0.0, 0.15, roughness * roughness));
 #if USE_NEE
         [[dont_flatten]] if (ls.pdf > 0.0 && (ls.ray_flags & RAY_TYPE_SPECULAR_BIT) != 0 && N_dot_L > 0.0) {
-            col += Evaluate_GlossyNode(ls, ray, surf, base_color, roughness, regularize_alpha, spec_ior,
-                                       spec_F0, mix_weight, (total_depth < g_params.max_total_depth), sh_r);
+            col += Evaluate_GlossyNode(ls, ray, surf, base_color, roughness, regularize_alpha,
+                                       (total_depth < g_params.max_total_depth), sh_r);
         }
 #endif
         [[dont_flatten]] if (spec_depth < get_spec_depth(g_params.max_ray_depth) && total_depth < g_params.max_total_depth) {
-            Sample_GlossyNode(ray, surf, base_color, roughness, regularize_alpha, spec_ior, spec_F0, rand_bsdf_uv,
-                              mix_weight, new_ray);
+            Sample_GlossyNode(ray, surf, base_color, roughness, regularize_alpha, rand_bsdf_uv, new_ray);
         }
-    } else [[dont_flatten]] if (mat.type == RefractiveNode) {
+    } else [[dont_flatten]] if (BUCKET == RefractiveNode) {
+        feature_w = smoothstep(0.0, 0.5, smoothstep(0.0, 0.15, roughness * roughness));
 #if USE_NEE
         [[dont_flatten]] if (ls.pdf > 0.0 && (ls.ray_flags & RAY_TYPE_REFR_BIT) != 0 && N_dot_L < 0.0) {
             const float eta = is_backfacing ? (mat.ior / ext_ior) : (ext_ior / mat.ior);
-            col += Evaluate_RefractiveNode(ls, ray, surf, base_color, roughness, regularize_alpha, eta, mix_weight,
+            col += Evaluate_RefractiveNode(ls, ray, surf, base_color, roughness, regularize_alpha, eta,
                                            (total_depth < g_params.max_total_depth), sh_r);
         }
 #endif
         [[dont_flatten]] if (refr_depth < get_refr_depth(g_params.max_ray_depth) && total_depth < g_params.max_total_depth) {
             Sample_RefractiveNode(ray, surf, base_color, roughness, regularize_alpha, is_backfacing, mat.ior, ext_ior, rand_bsdf_uv,
-                                  mix_weight, new_ray);
+                                  new_ray);
         }
-    } else [[dont_flatten]] if (mat.type == EmissiveNode) {
+    } else [[dont_flatten]] if (BUCKET == EmissiveNode) {
         float mis_weight = 1.0;
 #if USE_NEE && !PRIMARY
         [[dont_flatten]] if ((mat.flags & MAT_FLAG_IMP_SAMPLE) != 0) {
 #if USE_HIERARCHICAL_NEE
             // TODO: maybe this can be done more efficiently
-            const float pdf_factor = EvalTriLightFactor(surf.P, ro, tri_index);
+            const float pdf_factor = EvalTriLightFactor(surf.P, tri_index);
 #else
             const float pdf_factor = float(g_params.li_count);
 #endif
@@ -2364,70 +2903,119 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
             }
         }
 #endif
-        col += mix_weight * mis_weight * mat.tangent_rotation_or_strength * base_color;
-    } else [[dont_flatten]] if (mat.type == PrincipledNode) {
-        float metallic = unpack_unorm_16((mat.tint_and_metallic >> 16) & 0xffff);
+        col += mis_weight * mat.tangent_rotation_or_strength * base_color;
+    } else [[dont_flatten]] if (BUCKET == PrincipledNode) {
+        float metallic = unpack_unorm_16(mat.metallic_and_transmission & 0xffff);
         [[dont_flatten]] if (mat.textures[METALLIC_TEXTURE] != 0xffffffff) {
             const float metallic_lod = get_texture_lod(texSize(mat.textures[METALLIC_TEXTURE]), lambda);
-            metallic *= SampleBilinear(mat.textures[METALLIC_TEXTURE], surf.uvs, int(metallic_lod), tex_rand).r;
+            metallic *= SampleBilinear_Uniform(mat.textures[METALLIC_TEXTURE], surf.uvs, int(metallic_lod), tex_rand).r;
         }
 
-        float specular = unpack_unorm_16(mat.specular_and_specular_tint & 0xffff);
-        [[dont_flatten]] if (mat.textures[SPECULAR_TEXTURE] != 0xffffffff) {
-            const float specular_lod = get_texture_lod(texSize(mat.textures[SPECULAR_TEXTURE]), lambda);
-            specular *= SampleBilinear(mat.textures[SPECULAR_TEXTURE], surf.uvs, int(specular_lod), tex_rand).r;
+        float ior_level = unpack_unorm_16(mat.ior_level_and_specular_tint0 & 0xffff);
+        [[dont_flatten]] if (mat.textures[IOR_LEVEL_TEXTURE] != 0xffffffff) {
+            const uint ior_level_tex = mat.textures[IOR_LEVEL_TEXTURE];
+            const float ior_level_lod = get_texture_lod(texSize(ior_level_tex), lambda);
+            vec4 ior_level_color = SampleBilinear_Uniform(ior_level_tex, surf.uvs, int(ior_level_lod), tex_rand);
+            [[flatten]] if ((ior_level_tex & TEX_SRGB_BIT) != 0) {
+                ior_level_color.rgb = srgb_to_linear(ior_level_color.rgb);
+            }
+            ior_level *= ior_level_color.r;
         }
 
-        const float specular_tint = unpack_unorm_16((mat.specular_and_specular_tint >> 16) & 0xffff);
-        const float transmission = unpack_unorm_16(mat.transmission_and_transmission_roughness & 0xffff);
-        const float clearcoat = unpack_unorm_16(mat.clearcoat_and_clearcoat_roughness & 0xffff);
-        const float clearcoat_roughness = unpack_unorm_16((mat.clearcoat_and_clearcoat_roughness >> 16) & 0xffff);
-        const float sheen = 2.0 * unpack_unorm_16(mat.sheen_and_sheen_tint & 0xffff);
-        const float sheen_tint = unpack_unorm_16((mat.sheen_and_sheen_tint >> 16) & 0xffff);
+        const float diffuse_roughness = unpack_unorm_16(mat.diffuse_and_sheen & 0xffff);
+        const float sheen_roughness = unpack_unorm_16(mat.sheen_roughness_and_sheen_tint0 & 0xffff);
+        const vec3 specular_tint = vec3(unpack_unorm_16((mat.ior_level_and_specular_tint0 >> 16) & 0xffff),
+                                        unpack_unorm_16(mat.specular_tint12 & 0xffff),
+                                        unpack_unorm_16((mat.specular_tint12 >> 16) & 0xffff));
+        const float transmission = unpack_unorm_16((mat.metallic_and_transmission >> 16) & 0xffff);
+        const float coat_weight = unpack_unorm_16(mat.coat_weight_and_coat_roughness & 0xffff);
+        const float coat_roughness = unpack_unorm_16((mat.coat_weight_and_coat_roughness >> 16) & 0xffff);
+        const float sheen = unpack_unorm_16((mat.diffuse_and_sheen >> 16) & 0xffff);
+        const vec3 sheen_tint = vec3(unpack_unorm_16((mat.sheen_roughness_and_sheen_tint0 >> 16) & 0xffff),
+                                     unpack_unorm_16(mat.sheen_tint12 & 0xffff),
+                                     unpack_unorm_16((mat.sheen_tint12 >> 16) & 0xffff));
 
         diff_params_t diff;
         diff.base_color = base_color;
-        diff.sheen_color = sheen * mix(vec3(1.0), tint_color, sheen_tint);
-        diff.roughness = roughness;
+        diff.sheen_color = sheen * sheen_tint;
+        diff.roughness = diffuse_roughness;
+        diff.sheen_roughness = sheen_roughness;
 
         spec_params_t spec;
-        spec.tmp_col = mix(vec3(1.0), tint_color, specular_tint);
-        spec.tmp_col = mix(specular * 0.08 * spec.tmp_col, base_color, metallic);
+        const float base_F0 = fresnel_dielectric_cos(1.0, mat.ior);
+        spec.F0 = clamp(2.0 * ior_level * base_F0, 0.0, 0.9999);
+        const float sqrt_F0 = sqrt(spec.F0);
+        spec.fresnel_ior = (1.0 + sqrt_F0) / (1.0 - sqrt_F0);
+        spec.tmp_col = mix(spec.F0 * specular_tint, base_color, metallic);
         spec.roughness = roughness;
-        spec.ior = (2.0 / (1.0 - sqrt(0.08 * specular))) - 1.0;
-        spec.F0 = fresnel_dielectric_cos(1.0, spec.ior);
+        spec.ior = mat.ior;
         spec.anisotropy = unpack_unorm_16((mat.roughness_and_anisotropic >> 16) & 0xffff);
+        spec.metallic = metallic;
+        spec.metal_f0 = base_color;
+        spec.metal_f82_b = fresnel_f82tint_B(spec.metal_f0, specular_tint);
 
-        clearcoat_params_t coat;
-        coat.roughness = clearcoat_roughness;
-        coat.ior = (2.0 / (1.0 - sqrt(0.08 * clearcoat))) - 1.0;
-        coat.F0 = fresnel_dielectric_cos(1.0, coat.ior);
+        coat_params_t coat;
+        coat.weight = coat_weight;
+        coat.roughness = coat_roughness;
+        coat.ior = mat.coat_ior;
+        coat.F0 = fresnel_dielectric_cos(1.0, mat.coat_ior);
 
         transmission_params_t trans;
-        trans.roughness =
-            1.0 - (1.0 - roughness) * (1.0 - unpack_unorm_16((mat.transmission_and_transmission_roughness >> 16) & 0xffff));
-        trans.int_ior = mat.ior;
         trans.eta = is_backfacing ? (mat.ior / ext_ior) : (ext_ior / mat.ior);
-        trans.fresnel = fresnel_dielectric_cos(dot(I, surf.N), 1.0 / trans.eta);
         trans.backfacing = is_backfacing;
 
         // Approximation of FH (using shading normal)
-        const float FN = (fresnel_dielectric_cos(dot(I, surf.N), spec.ior) - spec.F0) / (1.0 - spec.F0);
+        const float FN = (fresnel_dielectric_cos(dot(I, surf.N), spec.fresnel_ior) - spec.F0) / (1.0 - spec.F0);
 
         const vec3 approx_spec_col = mix(spec.tmp_col, vec3(1.0), FN);
         const float spec_color_lum = lum(approx_spec_col);
+        // matches Cycles' sheen closure sample_weight = average(sheen_weight * sheen_tint)
+        const float sheen_lum = lum(diff.sheen_color);
 
         lobe_weights_t lobe_weights =
-            get_lobe_weights(mix(base_color_lum, 1.0, sheen), spec_color_lum, specular, metallic, transmission, clearcoat);
+            get_lobe_weights(base_color_lum, sheen_lum, spec_color_lum, ior_level, metallic, transmission, coat_weight);
+
+        // guide-feature blend: closure diffuse shares via smooth GGX alpha (calc_alpha gives
+        // alpha_x*alpha_y = roughness^4, so geometric mean alpha = roughness^2, anisotropy-free)
+        const float spec_ss = smoothstep(0.0, 0.15, roughness * roughness);
+        const float coat_ss = smoothstep(0.0, 0.15, coat_roughness * coat_roughness);
+        const float share = lobe_weights.diffuse + lobe_weights.sheen + lobe_weights.clearcoat * coat_ss +
+                            (lobe_weights.specular + lobe_weights.refraction) * spec_ss;
+        feature_w = smoothstep(0.0, 0.5, share);
+        // Deferral albedo = estimated closure albedo: hemispherical Fresnel for
+        // dielectrics, full tint once transmission closes the energy loop (F+T=1)
+        feat_defer_col = mix(mix(spec.F0, 1.0, FN) * specular_tint, base_color, metallic);
+        feat_defer_col = mix(feat_defer_col, base_color, transmission);
 
 #if USE_NEE
         [[dont_flatten]] if (ls.pdf > 0.0) {
             col += Evaluate_PrincipledNode(ls, ray, surf, lobe_weights, diff, spec, coat, trans, metallic, transmission, N_dot_L,
-                                           mix_weight, (total_depth < g_params.max_total_depth), regularize_alpha, sh_r);
+                                           (total_depth < g_params.max_total_depth), regularize_alpha, sh_r);
         }
 #endif
-        Sample_PrincipledNode(ray, surf, lobe_weights, diff, spec, coat, trans, metallic, transmission, rand_bsdf_uv, mix_rand,
-                              mix_weight, regularize_alpha, new_ray);
+        Sample_PrincipledNode(ray, surf, lobe_weights, diff, spec, coat, trans, metallic, transmission, rand_bsdf_uv,
+                              mix_term_rand.x, regularize_alpha, new_ray);
+    }
+
+    // guide-feature aux outputs (mirror Ref::ShadeSurface): the hit writes feature_w of its
+    // (chain-tinted) albedo and weighted normal; deferred part rides the ray.fw chain
+    [[unroll]] for (int i = 0; i < 3; ++i) {
+        out_base_color[i] = base_color[i] * ray.fw[i];
+#if !CACHE_UPDATE
+        const float n_scale = feature_w * (ray.fw[0] + ray.fw[1] + ray.fw[2]) * (1.0 / 3.0);
+        out_normals[i] = surf.N[i] * n_scale;
+#endif
+    }
+    out_feature_w = feature_w;
+
+    // the deferred (1-feature_w) specular-ish albedo continues the feature chain on the next
+    // bounce; refracted chains carry absorption tint
+    [[flatten]] if (new_ray.pdf > 0.0) {
+        const vec3 feat = get_ray_type(new_ray.depth) == RAY_TYPE_REFR ? base_color : feat_defer_col;
+        const float defer_w = 1.0 - feature_w;
+        [[unroll]] for (int i = 0; i < 3; ++i) {
+            new_ray.fw[i] = ray.fw[i] * feat[i] * defer_w;
+        }
     }
 
 #if USE_PATH_TERMINATION
@@ -2437,7 +3025,7 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
 #endif
 
 #if !CACHE_UPDATE
-    new_ray.c[0] *= ray.c[0]; new_ray.c[1] *= ray.c[1]; new_ray.c[2] *= ray.c[2];
+    new_ray.c[0] *= ray.c[0] * mix_weight; new_ray.c[1] *= ray.c[1] * mix_weight; new_ray.c[2] *= ray.c[2] * mix_weight;
 #endif
     const float lum = max(new_ray.c[0], max(new_ray.c[1], new_ray.c[2]));
     const float p = mix_term_rand.y;
@@ -2453,7 +3041,7 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
 
 #if USE_NEE
     #if !CACHE_UPDATE
-        sh_r.c[0] *= ray.c[0]; sh_r.c[1] *= ray.c[1]; sh_r.c[2] *= ray.c[2];
+        sh_r.c[0] *= ray.c[0] * mix_weight; sh_r.c[1] *= ray.c[1] * mix_weight; sh_r.c[2] *= ray.c[2] * mix_weight;
     #endif
     const float sh_lum = max(sh_r.c[0], max(sh_r.c[1], sh_r.c[2]));
     [[dont_flatten]] if (sh_lum > 0.0) {
@@ -2473,7 +3061,10 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
 #endif
 
 #if !CACHE_UPDATE
-    col *= vec3(ray.c[0], ray.c[1], ray.c[2]);
+    col *= vec3(ray.c[0] * mix_weight, ray.c[1] * mix_weight, ray.c[2] * mix_weight);
+#else
+    // the cache store excludes throughput, so it keeps the chain selection weight explicitly
+    col *= mix_weight;
 #endif
 
     const float sum = col.r + col.g + col.b;
@@ -2482,6 +3073,7 @@ vec3 ShadeSurface(const int ray_index, const hit_data_t inter, const ray_data_t 
     }
 
     return col;
+#endif // BUCKET_KIND == 2 / 3 bodies above
 }
 
 layout (local_size_x = LOCAL_GROUP_SIZE_X, local_size_y = LOCAL_GROUP_SIZE_Y, local_size_z = 1) in;
@@ -2496,32 +3088,74 @@ void main() {
     const int y = int(g_params.rect.y + gl_GlobalInvocationID.y);
 
     const int index = int(gl_GlobalInvocationID.y * g_params.rect.z) + x;
+    const int ray_index = index;
 #else
-    const int index = int(gl_WorkGroupID.x * 64 + gl_LocalInvocationIndex);
-    if (index >= g_inout_counters[1]) {
+    const int wg_index = int(gl_WorkGroupID.x * 64 + gl_LocalInvocationIndex);
+    // per-bucket dispatch: the range lives GPU-side in the scan scratch, the bucket id is compiled in
+    const int base = int(g_bucket_scratch[BUCKET_SCRATCH_OFFSETS_OFF + BUCKET]);
+    const int end = int(g_bucket_scratch[BUCKET_SCRATCH_OFFSETS_OFF + BUCKET + 1]);
+    if (base + wg_index >= end) {
+        return;
+    }
+    const int index = int(g_bucket_perm[base + wg_index]);
+    // the scan pads each cell range to a whole group; a pad invocation shades nothing
+    if (index == int(BUCKET_PAD_SLOT)) {
         return;
     }
 
-    const int x = int((g_rays[index].xy >> 16) & 0xffff);
-    const int y = int(g_rays[index].xy & 0xffff);
+#if PRIMARY
+    const int ray_index = index;
+#else // PRIMARY
+    const int ray_index = int(g_sort_ray_indices[index]);
+#endif // PRIMARY
+
+    const int x = int((g_rays[ray_index].xy >> 16) & 0xffff);
+    const int y = int(g_rays[ray_index].xy & 0xffff);
 #endif
 
     const hit_data_t inter = g_hits[index];
-    const ray_data_t ray = g_rays[index];
+    const ray_data_t ray = g_rays[ray_index];
 
     vec3 base_color = vec3(0.0), normals = vec3(0.0);
-    vec3 col = ShadeSurface(index, inter, ray, base_color, normals);
+    // -1: no surface shading happened (sky / area light / cache hit early-out)
+    float feature_w = -1.0;
+    vec3 col = ShadeSurface(index, inter, ray, base_color, normals, feature_w);
 
 #if !PRIMARY && !CACHE_UPDATE
     col += imageLoad(g_out_img, ivec2(x, y)).rgb;
 #endif
     imageStore(g_out_img, ivec2(x, y), vec4(col, 1.0));
 #if OUTPUT_BASE_COLOR && !CACHE_UPDATE
-    const float norm_factor = max(max(base_color.x, base_color.y), max(base_color.z, 1.0));
-    base_color /= norm_factor;
-    imageStore(g_out_base_color_img, ivec2(x, y), vec4(base_color, 0.0));
+    // guide features: per-sample chain portions accumulate into the tile temps (primary
+    // stores, secondaries add); MixIncremental folds the cross-iteration running mean
+    if (feature_w > 0.0) {
+        const float norm_factor = max(max(base_color.x, max(base_color.y, base_color.z)), 1.0);
+        const vec4 portion = vec4(base_color * feature_w / norm_factor, feature_w);
+    #if PRIMARY
+        imageStore(g_out_base_color_img, ivec2(x, y), portion);
+    #else
+        imageStore(g_out_base_color_img, ivec2(x, y), imageLoad(g_out_base_color_img, ivec2(x, y)) + portion);
+    #endif
+    }
+    #if PRIMARY
+    else {
+        imageStore(g_out_base_color_img, ivec2(x, y), vec4(0.0));
+    }
+    #endif
 #endif
-#if OUTPUT_DEPTH_NORMALS || CACHE_UPDATE
+#if OUTPUT_DEPTH_NORMALS && !CACHE_UPDATE
+    #if PRIMARY
+        vec4 dn_val = vec4(0.0);
+        if (feature_w >= 0.0)
+            dn_val = vec4(normals, inter.t);
+        imageStore(g_out_depth_normals_img, ivec2(x, y), dn_val);
+    #else
+        if (feature_w > 0.0)
+            imageStore(g_out_depth_normals_img, ivec2(x, y),
+                       imageLoad(g_out_depth_normals_img, ivec2(x, y)) + vec4(normals, 0.0));
+    #endif
+#endif
+#if CACHE_UPDATE
     imageStore(g_out_depth_normals_img, ivec2(x, y), vec4(normals, inter.t));
 #endif
 }
